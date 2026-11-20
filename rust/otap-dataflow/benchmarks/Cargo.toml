@@ -49,6 +49,7 @@ unsync.workspace = true
 otel-arrow-dfe-test-net.workspace = true
 tokio-stream.workspace = true
 weaver_common.workspace = true
+weaver_forge.workspace = true
 weaver_semconv.workspace = true
 bytes.workspace = true
 
@@ -92,6 +93,10 @@ harness = false
 
 [[bench]]
 name = "otlp_bytes"
+harness = false
+
+[[bench]]
+name = "traffic_generator"
 harness = false
 
 [[bench]]
