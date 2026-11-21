@@ -18,16 +18,24 @@ use super::otap_batch::{
     AttrValue, HistogramPoint, LogRecordRow, LogsBatch, MetricRow, MetricsBatch, NumberPoint,
     TracesBatch, append_attribute, append_key_value,
 };
-use crate::receivers::traffic_generator::attributes::get_attribute_name_value;
+use crate::receivers::traffic_generator::attributes::{
+    get_attribute_name_value, get_scalar_attribute_value,
+};
 use crate::receivers::traffic_generator::fake_data::current_time;
+use otel_arrow_dfe_pdata::arrow::datatypes::ArrowPrimitiveType;
 use otel_arrow_dfe_pdata::encode::Result;
-use otel_arrow_dfe_pdata::encode::record::attributes::AttributesRecordBatchBuilder;
+use otel_arrow_dfe_pdata::encode::record::attributes::{
+    AttributesRecordBatchBuilder, AttributesRecordBatchBuilderConstructorHelper,
+};
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
+use otel_arrow_dfe_pdata::otlp::attributes::parent_id::ParentId;
 use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
 use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::SeverityNumber;
 use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::AggregationTemporality;
 use otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::span::SpanKind;
+use rand::Rng;
 use weaver_forge::v1::registry::ResolvedRegistry;
+use weaver_resolved_schema::v1::attribute::Attribute;
 use weaver_semconv::v1::group::{GroupType, InstrumentSpec, SpanKindSpec};
 
 /// Generates an OTAP traces batch with `signal_count` spans, cycling through
@@ -47,15 +55,12 @@ pub fn semconv_otap_traces(
     }
     append_resource_attributes(&mut batch.resource_attrs);
 
+    let mut rng = rand::rng();
     for i in 0..signal_count {
         let group = groups[i % groups.len()];
         let span_id = batch.append_span(&group.id, otel_span_kind(group.span_kind.as_ref()))?;
         for attribute in &group.attributes {
-            append_key_value(
-                &mut batch.span_attrs,
-                span_id,
-                &get_attribute_name_value(attribute),
-            )?;
+            append_registry_attribute(&mut batch.span_attrs, span_id, attribute, &mut rng)?;
         }
         for event_name in &group.events {
             batch.append_event(span_id, event_name)?;
@@ -83,6 +88,7 @@ pub fn semconv_otap_logs(
 
     // Reused across records so rendering each body does not allocate.
     let mut body = String::new();
+    let mut rng = rand::rng();
     for i in 0..signal_count {
         let group = groups[i % groups.len()];
         body.clear();
@@ -100,11 +106,7 @@ pub fn semconv_otap_logs(
             has_attributes: !group.attributes.is_empty(),
         })?;
         for attribute in &group.attributes {
-            append_key_value(
-                &mut batch.log_attrs,
-                log_id,
-                &get_attribute_name_value(attribute),
-            )?;
+            append_registry_attribute(&mut batch.log_attrs, log_id, attribute, &mut rng)?;
         }
     }
     batch.finish()
@@ -130,6 +132,7 @@ pub fn semconv_otap_metrics(
     }
     append_resource_attributes(&mut batch.resource_attrs);
 
+    let mut rng = rand::rng();
     for i in 0..signal_count {
         let group = groups[i % groups.len()];
         let Some(instrument) = &group.instrument else {
@@ -190,10 +193,35 @@ pub fn semconv_otap_metrics(
             (&mut batch.ndp_attrs, id)
         };
         for attribute in &group.attributes {
-            append_key_value(attrs, id, &get_attribute_name_value(attribute))?;
+            append_registry_attribute(attrs, id, attribute, &mut rng)?;
         }
     }
     batch.finish()
+}
+
+/// Append one registry attribute to `builder` under `parent_id`.
+///
+/// Scalar attributes are written straight into the Arrow builder, borrowing
+/// the registry key and any string example. Array-valued attributes fall back
+/// to building a prost `KeyValue` via [`get_attribute_name_value`]. The chosen
+/// values are identical to the all-`KeyValue` path.
+fn append_registry_attribute<T, R: Rng + ?Sized>(
+    builder: &mut AttributesRecordBatchBuilder<T>,
+    parent_id: <T::ArrayType as ArrowPrimitiveType>::Native,
+    attribute: &Attribute,
+    rng: &mut R,
+) -> Result<()>
+where
+    T: ParentId + AttributesRecordBatchBuilderConstructorHelper,
+    <T::ArrayType as ArrowPrimitiveType>::Native: Copy,
+{
+    match get_scalar_attribute_value(attribute, rng) {
+        Some(value) => {
+            append_attribute(builder, parent_id, &attribute.name, value);
+            Ok(())
+        }
+        None => append_key_value(builder, parent_id, &get_attribute_name_value(attribute)),
+    }
 }
 
 /// Resource attributes shared by all semconv batches.
@@ -218,7 +246,7 @@ mod tests {
     use super::super::compression_ratio_tests::load_semconv_registry;
     use super::super::otap_batch::OtlpEncoder;
     use super::*;
-    use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::KeyValue;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
     use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogsData;
     use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{MetricsData, metric::Data};
     use otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::TracesData;
@@ -357,5 +385,112 @@ mod tests {
         ] {
             assert_eq!(records.num_items(), 0);
         }
+    }
+
+    /// Classify the scalar kind of a prost `AnyValue`, or `None` for
+    /// array/kvlist/bytes/unset values.
+    fn scalar_kind(value: Option<&AnyValue>) -> Option<&'static str> {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value::Value;
+        match value.and_then(|v| v.value.as_ref()) {
+            Some(Value::StringValue(_)) => Some("str"),
+            Some(Value::IntValue(_)) => Some("int"),
+            Some(Value::DoubleValue(_)) => Some("double"),
+            Some(Value::BoolValue(_)) => Some("bool"),
+            _ => None,
+        }
+    }
+
+    /// Scenario: Every attribute in every registry group is mapped by both the
+    /// scalar fast path and the prost `KeyValue` path. Each path is sampled
+    /// several times because some `any`-typed attributes have examples of
+    /// differing types (e.g. `["#ff0000", true, 3]`).
+    /// Guarantees: The scalar fast path returns `Some` (handles it inline)
+    /// exactly when the `KeyValue` path can yield a scalar, and returns `None`
+    /// (falls back) exactly when the `KeyValue` path yields an
+    /// array/kvlist/bytes value; so the fast path never turns a scalar
+    /// attribute into an array or vice versa.
+    #[test]
+    fn scalar_path_matches_key_value_path_for_all_registry_attributes() {
+        /// Samples per attribute: enough that a mixed-type example set is very
+        /// likely to exercise more than one of its variants.
+        const SAMPLES: usize = 16;
+        let mut rng = rand::rng();
+        let mut scalar_count = 0usize;
+        let mut array_count = 0usize;
+        for group in &registry().groups {
+            for attribute in &group.attributes {
+                // An attribute is scalar-capable if any KeyValue draw is scalar;
+                // array-only if every draw is an array/kvlist/bytes value.
+                let mut kv_has_scalar = false;
+                let mut kv_has_array = false;
+                for _ in 0..SAMPLES {
+                    let kv = get_attribute_name_value(attribute);
+                    if scalar_kind(kv.value.as_ref()).is_some() {
+                        kv_has_scalar = true;
+                    } else {
+                        kv_has_array = true;
+                    }
+                }
+                let takes_fast_path = get_scalar_attribute_value(attribute, &mut rng).is_some();
+                if takes_fast_path {
+                    assert!(
+                        kv_has_scalar,
+                        "attribute {} uses the scalar fast path but KeyValue path never yields a scalar",
+                        attribute.name
+                    );
+                    scalar_count += 1;
+                } else {
+                    assert!(
+                        !kv_has_scalar && kv_has_array,
+                        "attribute {} falls back but KeyValue path can yield a scalar",
+                        attribute.name
+                    );
+                    array_count += 1;
+                }
+            }
+        }
+        // The registry must exercise both the scalar and the array branches,
+        // otherwise this test would not cover the fallback it is guarding.
+        assert!(scalar_count > 0, "expected some scalar attributes");
+        assert!(array_count > 0, "expected some array attributes");
+    }
+
+    /// Scenario: A semconv logs batch is built through the scalar fast path and
+    /// then decoded from its encoded OTLP bytes.
+    /// Guarantees: Every emitted attribute whose registry definition is scalar
+    /// decodes to a scalar OTLP value, confirming the fast path does not emit
+    /// an array or null for a scalar attribute.
+    #[test]
+    fn semconv_logs_emit_scalar_values_for_scalar_attributes() {
+        let groups = groups(GroupType::Event);
+        let count = groups.len();
+        let logs = LogsData::decode(
+            encode(semconv_otap_logs(count, registry()).expect("build logs")).as_slice(),
+        )
+        .expect("decode logs");
+        let records = &logs.resource_logs[0].scope_logs[0].log_records;
+
+        let mut rng = rand::rng();
+        let mut checked = 0usize;
+        for (i, record) in records.iter().enumerate() {
+            let group = groups[i % groups.len()];
+            for attribute in &group.attributes {
+                if get_scalar_attribute_value(attribute, &mut rng).is_none() {
+                    continue;
+                }
+                let kv = record
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == attribute.name)
+                    .unwrap_or_else(|| panic!("missing attribute {}", attribute.name));
+                assert!(
+                    scalar_kind(kv.value.as_ref()).is_some(),
+                    "attribute {} decoded to a non-scalar value",
+                    attribute.name
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "expected to check some scalar attributes");
     }
 }

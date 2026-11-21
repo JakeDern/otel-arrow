@@ -520,11 +520,16 @@ impl MetricsBatch {
     }
 }
 
-/// A generated attribute value.
+/// A generated scalar attribute value.
+///
+/// Array-valued attributes are not represented here; those are appended
+/// through [`append_key_value`] from a prost `KeyValue` instead.
 #[derive(Clone, Copy)]
 pub(super) enum AttrValue<'a> {
     Str(&'a str),
     Int(i64),
+    Double(f64),
+    Bool(bool),
 }
 
 /// Append one attribute row (parent id, key, value) to an attributes builder.
@@ -541,6 +546,8 @@ pub(super) fn append_attribute<T>(
     match value {
         AttrValue::Str(s) => builder.any_values_builder.append_str(s.as_bytes()),
         AttrValue::Int(v) => builder.any_values_builder.append_int(v),
+        AttrValue::Double(v) => builder.any_values_builder.append_double(v),
+        AttrValue::Bool(v) => builder.any_values_builder.append_bool(v),
     }
 }
 

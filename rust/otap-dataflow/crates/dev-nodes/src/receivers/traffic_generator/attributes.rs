@@ -3,13 +3,113 @@
 
 //! Handles mapping attributes defined in a resolved registry to a KeyValue pair for a otlp signal
 
+use crate::receivers::traffic_generator::otap_batch::AttrValue;
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+use rand::Rng;
 use rand::seq::IndexedRandom;
 use weaver_resolved_schema::v1::attribute::Attribute;
 use weaver_semconv::v1::attribute::ValueSpec;
 use weaver_semconv::v1::attribute::{
     AttributeType, Examples, PrimitiveOrArrayTypeSpec, TemplateTypeSpec,
 };
+
+/// Pick a scalar [`AttrValue`] for `attribute`, borrowing string examples
+/// directly from the registry, or return `None` when the attribute is
+/// array-valued.
+///
+/// The value choices match [`get_attribute_name_value`] exactly for every
+/// scalar shape: the same examples are considered and the same random
+/// selection (via `rng`) is made. Callers handle the `None` (array) case by
+/// falling back to [`get_attribute_name_value`] and appending the resulting
+/// prost `KeyValue`. Keeping arrays on that path avoids duplicating the array
+/// encoding here while removing the per-attribute `KeyValue` allocation for the
+/// common scalar attributes.
+pub(super) fn get_scalar_attribute_value<'a, R: Rng + ?Sized>(
+    attribute: &'a Attribute,
+    rng: &mut R,
+) -> Option<AttrValue<'a>> {
+    let value_spec = |v: &'a ValueSpec| match v {
+        ValueSpec::Int(i) => AttrValue::Int(*i),
+        ValueSpec::Double(d) => AttrValue::Double(f64::from(*d)),
+        ValueSpec::String(s) => AttrValue::Str(s.as_str()),
+        ValueSpec::Bool(b) => AttrValue::Bool(*b),
+    };
+    match &attribute.r#type {
+        AttributeType::PrimitiveOrArray(primitive_or_array) => match primitive_or_array {
+            PrimitiveOrArrayTypeSpec::Boolean => Some(AttrValue::Bool(true)),
+            PrimitiveOrArrayTypeSpec::Int => Some(match &attribute.examples {
+                Some(Examples::Int(i)) => AttrValue::Int(*i),
+                Some(Examples::Ints(ints)) => AttrValue::Int(*ints.choose(rng).unwrap_or(&42)),
+                _ => AttrValue::Int(42),
+            }),
+            PrimitiveOrArrayTypeSpec::Double => Some(match &attribute.examples {
+                Some(Examples::Double(d)) => AttrValue::Double(f64::from(*d)),
+                Some(Examples::Doubles(doubles)) => {
+                    AttrValue::Double(f64::from(*doubles.choose(rng).unwrap_or(&(3.13).into())))
+                }
+                _ => AttrValue::Double(3.13),
+            }),
+            PrimitiveOrArrayTypeSpec::String => Some(match &attribute.examples {
+                Some(Examples::String(s)) => AttrValue::Str(s.as_str()),
+                Some(Examples::Strings(strings)) => strings
+                    .choose(rng)
+                    .map_or(AttrValue::Str("value"), |s| AttrValue::Str(s.as_str())),
+                _ => AttrValue::Str("value"),
+            }),
+            PrimitiveOrArrayTypeSpec::Any => match &attribute.examples {
+                Some(Examples::Bool(b)) => Some(AttrValue::Bool(*b)),
+                Some(Examples::Bools(booleans)) => {
+                    Some(AttrValue::Bool(*booleans.choose(rng).unwrap_or(&true)))
+                }
+                Some(Examples::Int(i)) => Some(AttrValue::Int(*i)),
+                Some(Examples::Ints(ints)) => {
+                    Some(AttrValue::Int(*ints.choose(rng).unwrap_or(&42)))
+                }
+                Some(Examples::Double(d)) => Some(AttrValue::Double(f64::from(*d))),
+                Some(Examples::Doubles(doubles)) => Some(AttrValue::Double(f64::from(
+                    *doubles.choose(rng).unwrap_or(&(3.13).into()),
+                ))),
+                Some(Examples::String(s)) => Some(AttrValue::Str(s.as_str())),
+                Some(Examples::Strings(strings)) => Some(
+                    strings
+                        .choose(rng)
+                        .map_or(AttrValue::Str("value"), |s| AttrValue::Str(s.as_str())),
+                ),
+                Some(Examples::Any(any)) => Some(value_spec(any)),
+                Some(Examples::Anys(anys)) => {
+                    Some(anys.choose(rng).map_or(AttrValue::Str("value"), value_spec))
+                }
+                // Array-shaped Any examples fall back to the KeyValue path.
+                Some(
+                    Examples::ListOfBools(_)
+                    | Examples::ListOfInts(_)
+                    | Examples::ListOfDoubles(_)
+                    | Examples::ListOfStrings(_),
+                ) => None,
+                // Fallback to a default scalar value, matching get_attribute_name_value.
+                None => Some(AttrValue::Str("value")),
+            },
+            // Array primitive types are always array-valued.
+            PrimitiveOrArrayTypeSpec::Booleans
+            | PrimitiveOrArrayTypeSpec::Ints
+            | PrimitiveOrArrayTypeSpec::Doubles
+            | PrimitiveOrArrayTypeSpec::Strings => None,
+        },
+        AttributeType::Enum { members, .. } => Some(value_spec(&members[0].value)),
+        AttributeType::Template(template_type_spec) => match template_type_spec {
+            TemplateTypeSpec::String => Some(AttrValue::Str("template_value")),
+            TemplateTypeSpec::Int => Some(AttrValue::Int(42)),
+            TemplateTypeSpec::Double => Some(AttrValue::Double(3.13)),
+            TemplateTypeSpec::Boolean => Some(AttrValue::Bool(true)),
+            TemplateTypeSpec::Any => Some(AttrValue::Str("template_any_value")),
+            // Array template types are array-valued.
+            TemplateTypeSpec::Strings
+            | TemplateTypeSpec::Ints
+            | TemplateTypeSpec::Doubles
+            | TemplateTypeSpec::Booleans => None,
+        },
+    }
+}
 
 /// For the given attribute, return a name/value pair.
 /// Values are generated based on the attribute type and examples where possible.
