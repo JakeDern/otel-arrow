@@ -5,19 +5,28 @@
 
 //! Benchmarks the traffic generator's data generation paths.
 //!
-//! Each signal is measured two ways:
+//! Each signal is measured three ways:
 //! - `build`: construct one batch of signals in the generator's native form.
-//! - `build_encode`: construct the batch and encode it into the exported
-//!   `OtapPayload` bytes, matching what the producer does per batch.
+//! - `encode`: encode a pre-built batch into the exported `OtapPayload`
+//!   bytes. Only the encode step is timed; the batch is built in untimed
+//!   setup.
+//! - `generate`: drain one production run of a `TrafficProducer` whose shape
+//!   is a single batch of the given size, exercising the full
+//!   `SignalGenerator::generate_*` path end to end.
 //!
 //! Both the synthetic (hardcoded) and the semantic-conventions (registry)
 //! sources are covered. The semconv registry is loaded once, outside the
 //! timed loop, from the vendored copy under `vendor/semconv/model`.
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
+use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_dev_nodes::receivers::traffic_generator::config::{
     Config, DataSource, TrafficConfig,
 };
+use otel_arrow_dfe_dev_nodes::receivers::traffic_generator::producer::TrafficProducer;
 use otel_arrow_dfe_dev_nodes::receivers::traffic_generator::semconv_signal;
 use otel_arrow_dfe_dev_nodes::receivers::traffic_generator::synthetic_signal;
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
@@ -52,17 +61,66 @@ fn encode(message: OtlpProtoMessage) -> OtapPayload {
     message.try_into().expect("encode to OtapPayload")
 }
 
+fn registry_path() -> VirtualDirectoryPath {
+    VirtualDirectoryPath::LocalFolder {
+        path: concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/semconv/model").to_owned(),
+    }
+}
+
 /// Load the vendored semconv registry once for the semconv benchmarks.
 fn load_registry() -> ResolvedRegistry {
-    let registry_path = VirtualDirectoryPath::LocalFolder {
-        path: concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/semconv/model").to_owned(),
-    };
     let traffic_config = TrafficConfig::new(None, None, 512, 1, 1, 1);
-    Config::new(traffic_config, registry_path)
+    Config::new(traffic_config, registry_path())
         .with_data_source(DataSource::SemanticConventions)
         .get_registry()
         .expect("resolve registry")
         .expect("semconv registry present")
+}
+
+/// Traffic config whose production run is exactly one batch of `batch`
+/// signals of the given type.
+fn single_batch_traffic(signal: SignalType, batch: usize) -> TrafficConfig {
+    let (metric, trace, log) = match signal {
+        SignalType::Metrics => (1, 0, 0),
+        SignalType::Traces => (0, 1, 0),
+        SignalType::Logs => (0, 0, 1),
+    };
+    TrafficConfig::new(Some(batch), None, batch, metric, trace, log)
+}
+
+/// Benchmark draining one production run of a producer built from `config`.
+///
+/// The producer (and, for semconv, the registry) is built lazily once, outside
+/// the timed loop, so filtered-out benchmarks do not pay for it. Each
+/// iteration generates and encodes every batch in the run.
+fn bench_generate(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: BenchmarkId,
+    batch: usize,
+    config: &Config,
+) {
+    let mut producer: Option<TrafficProducer> = None;
+    _ = group.bench_function(id, |b| {
+        let producer = producer.get_or_insert_with(|| {
+            let producer = TrafficProducer::from_config(config).expect("build producer");
+            assert_eq!(
+                producer.run_count(),
+                batch as u64,
+                "run must contain exactly one batch worth of signals"
+            );
+            assert_eq!(producer.run_len(), 1, "run must contain exactly one batch");
+            producer
+        });
+        b.iter(|| {
+            let run = producer
+                .next_run()
+                .expect("next run")
+                .expect("run available");
+            for payload in run {
+                _ = black_box(payload.expect("generate payload"));
+            }
+        })
+    });
 }
 
 fn bench_synthetic_logs(c: &mut Criterion) {
@@ -82,15 +140,27 @@ fn bench_synthetic_logs(c: &mut Criterion) {
                 },
             );
             _ = group.bench_with_input(
-                BenchmarkId::new(format!("build_encode/{label}"), batch),
+                BenchmarkId::new(format!("encode/{label}"), batch),
                 &batch,
                 |b, &n| {
-                    b.iter(|| {
-                        let logs =
-                            synthetic_signal::static_otlp_logs_with_config(n, body, attrs, tc, None);
-                        black_box(encode(OtlpProtoMessage::Logs(logs)))
-                    })
+                    b.iter_batched(
+                        || synthetic_signal::static_otlp_logs_with_config(n, body, attrs, tc, None),
+                        |logs| black_box(encode(OtlpProtoMessage::Logs(logs))),
+                        BatchSize::SmallInput,
+                    )
                 },
+            );
+            let mut traffic = single_batch_traffic(SignalType::Logs, batch);
+            traffic.log_body_size_bytes = body;
+            traffic.num_log_attributes = attrs;
+            traffic.use_trace_context = tc;
+            let config =
+                Config::new(traffic, registry_path()).with_data_source(DataSource::Synthetic);
+            bench_generate(
+                &mut group,
+                BenchmarkId::new(format!("generate/{label}"), batch),
+                batch,
+                &config,
             );
         }
     }
@@ -101,20 +171,30 @@ fn bench_synthetic_traces(c: &mut Criterion) {
     let mut group = c.benchmark_group("traffic_generator/synthetic_traces");
     for &batch in BATCH_SIZES {
         _ = group.throughput(Throughput::Elements(batch as u64));
+        _ = group.bench_with_input(BenchmarkId::new("build/default", batch), &batch, |b, &n| {
+            b.iter(|| black_box(synthetic_signal::static_otlp_traces(n, None)))
+        });
         _ = group.bench_with_input(
-            BenchmarkId::new("build/default", batch),
-            &batch,
-            |b, &n| b.iter(|| black_box(synthetic_signal::static_otlp_traces(n, None))),
-        );
-        _ = group.bench_with_input(
-            BenchmarkId::new("build_encode/default", batch),
+            BenchmarkId::new("encode/default", batch),
             &batch,
             |b, &n| {
-                b.iter(|| {
-                    let traces = synthetic_signal::static_otlp_traces(n, None);
-                    black_box(encode(OtlpProtoMessage::Traces(traces)))
-                })
+                b.iter_batched(
+                    || synthetic_signal::static_otlp_traces(n, None),
+                    |traces| black_box(encode(OtlpProtoMessage::Traces(traces))),
+                    BatchSize::SmallInput,
+                )
             },
+        );
+        let config = Config::new(
+            single_batch_traffic(SignalType::Traces, batch),
+            registry_path(),
+        )
+        .with_data_source(DataSource::Synthetic);
+        bench_generate(
+            &mut group,
+            BenchmarkId::new("generate/default", batch),
+            batch,
+            &config,
         );
     }
     group.finish();
@@ -137,39 +217,61 @@ fn bench_synthetic_metrics(c: &mut Criterion) {
                 },
             );
             _ = group.bench_with_input(
-                BenchmarkId::new(format!("build_encode/{label}"), batch),
+                BenchmarkId::new(format!("encode/{label}"), batch),
                 &batch,
                 |b, &n| {
-                    b.iter(|| {
-                        let metrics =
-                            synthetic_signal::static_otlp_metrics_with_config(n, attrs, dps, None);
-                        black_box(encode(OtlpProtoMessage::Metrics(metrics)))
-                    })
+                    b.iter_batched(
+                        || synthetic_signal::static_otlp_metrics_with_config(n, attrs, dps, None),
+                        |metrics| black_box(encode(OtlpProtoMessage::Metrics(metrics))),
+                        BatchSize::SmallInput,
+                    )
                 },
+            );
+            let mut traffic = single_batch_traffic(SignalType::Metrics, batch);
+            traffic.num_metric_attributes = attrs;
+            traffic.num_data_points_per_metric = dps;
+            let config =
+                Config::new(traffic, registry_path()).with_data_source(DataSource::Synthetic);
+            bench_generate(
+                &mut group,
+                BenchmarkId::new(format!("generate/{label}"), batch),
+                batch,
+                &config,
             );
         }
     }
     group.finish();
 }
 
+/// Producer config for the semconv data source with a single-batch run.
+fn semconv_config(signal: SignalType, batch: usize) -> Config {
+    Config::new(single_batch_traffic(signal, batch), registry_path())
+        .with_data_source(DataSource::SemanticConventions)
+}
+
 fn bench_semconv_logs(c: &mut Criterion, registry: &ResolvedRegistry) {
     let mut group = c.benchmark_group("traffic_generator/semconv_logs");
     for &batch in BATCH_SIZES {
         _ = group.throughput(Throughput::Elements(batch as u64));
+        _ = group.bench_with_input(BenchmarkId::new("build/default", batch), &batch, |b, &n| {
+            b.iter(|| black_box(semconv_signal::semconv_otlp_logs(n, registry)))
+        });
         _ = group.bench_with_input(
-            BenchmarkId::new("build/default", batch),
-            &batch,
-            |b, &n| b.iter(|| black_box(semconv_signal::semconv_otlp_logs(n, registry))),
-        );
-        _ = group.bench_with_input(
-            BenchmarkId::new("build_encode/default", batch),
+            BenchmarkId::new("encode/default", batch),
             &batch,
             |b, &n| {
-                b.iter(|| {
-                    let logs = semconv_signal::semconv_otlp_logs(n, registry);
-                    black_box(encode(OtlpProtoMessage::Logs(logs)))
-                })
+                b.iter_batched(
+                    || semconv_signal::semconv_otlp_logs(n, registry),
+                    |logs| black_box(encode(OtlpProtoMessage::Logs(logs))),
+                    BatchSize::SmallInput,
+                )
             },
+        );
+        bench_generate(
+            &mut group,
+            BenchmarkId::new("generate/default", batch),
+            batch,
+            &semconv_config(SignalType::Logs, batch),
         );
     }
     group.finish();
@@ -179,20 +281,25 @@ fn bench_semconv_traces(c: &mut Criterion, registry: &ResolvedRegistry) {
     let mut group = c.benchmark_group("traffic_generator/semconv_traces");
     for &batch in BATCH_SIZES {
         _ = group.throughput(Throughput::Elements(batch as u64));
+        _ = group.bench_with_input(BenchmarkId::new("build/default", batch), &batch, |b, &n| {
+            b.iter(|| black_box(semconv_signal::semconv_otlp_traces(n, registry)))
+        });
         _ = group.bench_with_input(
-            BenchmarkId::new("build/default", batch),
-            &batch,
-            |b, &n| b.iter(|| black_box(semconv_signal::semconv_otlp_traces(n, registry))),
-        );
-        _ = group.bench_with_input(
-            BenchmarkId::new("build_encode/default", batch),
+            BenchmarkId::new("encode/default", batch),
             &batch,
             |b, &n| {
-                b.iter(|| {
-                    let traces = semconv_signal::semconv_otlp_traces(n, registry);
-                    black_box(encode(OtlpProtoMessage::Traces(traces)))
-                })
+                b.iter_batched(
+                    || semconv_signal::semconv_otlp_traces(n, registry),
+                    |traces| black_box(encode(OtlpProtoMessage::Traces(traces))),
+                    BatchSize::SmallInput,
+                )
             },
+        );
+        bench_generate(
+            &mut group,
+            BenchmarkId::new("generate/default", batch),
+            batch,
+            &semconv_config(SignalType::Traces, batch),
         );
     }
     group.finish();
@@ -202,20 +309,25 @@ fn bench_semconv_metrics(c: &mut Criterion, registry: &ResolvedRegistry) {
     let mut group = c.benchmark_group("traffic_generator/semconv_metrics");
     for &batch in BATCH_SIZES {
         _ = group.throughput(Throughput::Elements(batch as u64));
+        _ = group.bench_with_input(BenchmarkId::new("build/default", batch), &batch, |b, &n| {
+            b.iter(|| black_box(semconv_signal::semconv_otlp_metrics(n, registry)))
+        });
         _ = group.bench_with_input(
-            BenchmarkId::new("build/default", batch),
-            &batch,
-            |b, &n| b.iter(|| black_box(semconv_signal::semconv_otlp_metrics(n, registry))),
-        );
-        _ = group.bench_with_input(
-            BenchmarkId::new("build_encode/default", batch),
+            BenchmarkId::new("encode/default", batch),
             &batch,
             |b, &n| {
-                b.iter(|| {
-                    let metrics = semconv_signal::semconv_otlp_metrics(n, registry);
-                    black_box(encode(OtlpProtoMessage::Metrics(metrics)))
-                })
+                b.iter_batched(
+                    || semconv_signal::semconv_otlp_metrics(n, registry),
+                    |metrics| black_box(encode(OtlpProtoMessage::Metrics(metrics))),
+                    BatchSize::SmallInput,
+                )
             },
+        );
+        bench_generate(
+            &mut group,
+            BenchmarkId::new("generate/default", batch),
+            batch,
+            &semconv_config(SignalType::Metrics, batch),
         );
     }
     group.finish();
