@@ -1,42 +1,224 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! An entity registry recording the attribute sets associated with entities.
+//! The entity registry.
+//!
+//! The registry holds two kinds of entities:
+//!
+//! - Typed entities (RFC 0012), registered with [`EntityRegistry::register_typed`].
+//!   Each has an entity type, a registry-assigned [`Uid`], immutable attributes
+//!   tagged `scope` or `metadata`, and typed relationships to other entities.
+//!   Every registration creates a distinct entity; typed entities are never
+//!   deduplicated or looked up by attribute values. The scope attributes (from
+//!   the `part_of` chain) and the data point attributes (from `runs_on` and
+//!   `member_of`) are computed once at registration, since relationships that
+//!   project onto signals never change.
+//! - Attribute-set entities, registered with [`EntityRegistry::register`]. These
+//!   are identified and deduplicated by their attribute values. They remain for
+//!   tests and ad hoc scopes that are not part of the DFE entity model.
 
 use crate::attributes::{AttributeSetHandler, AttributeValue};
-use crate::descriptor::{AttributeValueType, AttributesDescriptor};
+use crate::descriptor::{AttributeField, AttributeValueType, AttributesDescriptor};
 use crate::registry::EntityKey;
+use parking_lot::Mutex;
 use slotmap::SlotMap;
-use std::collections::HashMap;
-use std::fmt::Debug;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-/// An attribute set associated with an entity.
+/// Environment variable that, when set to `1` or `true`, projects `metadata`
+/// attributes onto scopes in addition to `scope` attributes. Placement of
+/// metadata on signals is an open question in RFC 0012; the switch exists so
+/// both placements can be measured.
+pub const PROJECT_METADATA_ENV: &str = "OTAP_DFE_ENTITY_METADATA_ON_SCOPE";
+
+/// A registry-assigned unique entity identifier (UUID v7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Uid(uuid::Uuid);
+
+impl Uid {
+    /// Generates a new UUID v7 based identifier.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(uuid::Uuid::now_v7())
+    }
+}
+
+impl Default for Uid {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Display for Uid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.0, f)
+    }
+}
+
+/// Lifetime of an entity type relative to its containing entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifetime {
+    /// Cannot be recreated under the same name while its container exists.
+    Stable,
+    /// Can be recreated under the same name, or has no name. Its uid is placed
+    /// on the scope.
+    Ephemeral,
+}
+
+/// Relationship types between entities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelationshipKind {
+    /// The source is contained by the target. Projected onto scope attributes.
+    PartOf,
+    /// The source is placed on the target resource. Projected onto data point attributes.
+    RunsOn,
+    /// The source is a member of the target group. Projected onto data point attributes.
+    MemberOf,
+    /// Data flows from the source to the target. Never projected.
+    ConnectedTo,
+}
+
+impl RelationshipKind {
+    /// Returns the relationship type name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PartOf => "part_of",
+            Self::RunsOn => "runs_on",
+            Self::MemberOf => "member_of",
+            Self::ConnectedTo => "connected_to",
+        }
+    }
+
+    /// Whether the relationship projects the target onto data point attributes.
+    #[must_use]
+    pub const fn projects_onto_data_points(self) -> bool {
+        matches!(self, Self::RunsOn | Self::MemberOf)
+    }
+}
+
+/// How an entity attribute maps onto OpenTelemetry signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributeTag {
+    /// Placed on the scope of the entity and of every entity it contains.
+    Scope,
+    /// Descriptive; tracked on the entity but not projected onto signals by default.
+    Metadata,
+}
+
+/// A declared entity attribute.
+#[derive(Debug)]
+pub struct EntityAttributeField {
+    /// Attribute key, without the entity type prefix.
+    pub key: &'static str,
+    /// Signal mapping tag.
+    pub tag: AttributeTag,
+    /// Attribute value type.
+    pub r#type: AttributeValueType,
+    /// Short description.
+    pub brief: &'static str,
+}
+
+/// Static description of an entity type.
+#[derive(Debug)]
+pub struct EntityDescriptor {
+    /// Entity type, e.g. `node` or `pipeline_instance`.
+    pub entity_type: &'static str,
+    /// Lifetime relative to the containing entity.
+    pub lifetime: Lifetime,
+    /// Whether the entity is carried on the signal resource rather than the
+    /// scope (the engine). Such entities contribute nothing to scopes.
+    pub on_resource: bool,
+    /// Declared attributes, in declaration order.
+    pub attributes: &'static [EntityAttributeField],
+}
+
+/// A typed DFE entity. Implemented by `#[entity]` structs.
+pub trait Entity {
+    /// Static description of the entity type.
+    fn descriptor(&self) -> &'static EntityDescriptor;
+    /// Attribute values, in descriptor order.
+    fn attribute_values(&self) -> Vec<AttributeValue>;
+    /// Relationships to other registered entities.
+    fn relationships(&self) -> Vec<(RelationshipKind, EntityKey)>;
+}
+
+/// The projected scope attributes of an entity (or the attribute set of an
+/// attribute-set entity).
 #[derive(Debug, Clone)]
 pub struct EntityAttributeSet {
     descriptor: &'static AttributesDescriptor,
+    /// Entity type for typed entities; used as the instrumentation scope name.
+    entity_type: Option<&'static str>,
     values: Arc<[AttributeValue]>,
     // Precomputed sorted indices of attributes by key for efficient equality and hashing.
     sorted_indices: Arc<[usize]>,
 }
 
-/// A registry that maintains de-duplicated attribute sets for entities.
-#[derive(Default)]
+/// A registry of entities.
 pub struct EntityRegistry {
     entities: SlotMap<EntityKey, EntityEntry>,
     entities_by_signature: HashMap<EntityAttributeSet, EntityKey>,
+    project_metadata: bool,
+}
+
+impl Default for EntityRegistry {
+    fn default() -> Self {
+        let project_metadata = std::env::var(PROJECT_METADATA_ENV)
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Self {
+            entities: SlotMap::with_key(),
+            entities_by_signature: HashMap::new(),
+            project_metadata,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TypedEntity {
+    descriptor: &'static EntityDescriptor,
+    values: Vec<AttributeValue>,
+    extra: Option<BTreeMap<String, AttributeValue>>,
+    relationships: Vec<Relationship>,
+    /// This entity's own contribution to scopes (uid if ephemeral, prefixed
+    /// scope attributes). Used when another entity `runs_on` this one.
+    own_scope: Vec<(&'static str, AttributeValue)>,
+    /// Data point attributes projected onto every metric of the entity.
+    data_point_attributes: Arc<[(&'static str, AttributeValue)]>,
+}
+
+#[derive(Clone, Copy)]
+struct Relationship {
+    kind: RelationshipKind,
+    target: EntityKey,
+    target_uid: Uid,
 }
 
 #[derive(Clone)]
 struct EntityEntry {
-    /// Shared attribute set for this entity.
+    uid: Uid,
+    /// Projected scope attributes (typed) or the attribute set (attribute-set entity).
     attrs: Arc<EntityAttributeSet>,
-    /// Reference count for deduplicated entities so we can keep a stable key while
-    /// multiple callers register the same attribute set. This is bookkeeping to
-    /// drop entities once no metric set or event references them, which is needed
-    /// for live reconfiguration without registry leaks.
+    typed: Option<TypedEntity>,
+    /// Reference count: the owner, every metric set, and every contained entity
+    /// hold a reference. The entity is removed when it reaches zero.
     refs: usize,
+}
+
+/// A read-only view of an entity, used to list entities.
+#[derive(Debug)]
+pub struct EntityView<'a> {
+    /// Registry-assigned uid.
+    pub uid: Uid,
+    /// Entity type (or attribute-set name for attribute-set entities).
+    pub entity_type: &'static str,
+    /// Unprefixed attributes (scope and metadata), plus `custom` if present.
+    pub attributes: Vec<(&'static str, &'a AttributeValue)>,
+    /// Relationships to other entities.
+    pub relationships: Vec<(RelationshipKind, Uid)>,
 }
 
 impl AttributeSetHandler for EntityAttributeSet {
@@ -53,6 +235,14 @@ impl EntityAttributeSet {
     fn new(attrs: impl AttributeSetHandler) -> Self {
         let descriptor = attrs.descriptor();
         let values: Arc<[AttributeValue]> = attrs.attribute_values().into();
+        Self::from_parts(descriptor, None, values)
+    }
+
+    fn from_parts(
+        descriptor: &'static AttributesDescriptor,
+        entity_type: Option<&'static str>,
+        values: Arc<[AttributeValue]>,
+    ) -> Self {
         assert_eq!(
             descriptor.fields.len(),
             values.len(),
@@ -68,9 +258,16 @@ impl EntityAttributeSet {
 
         Self {
             descriptor,
+            entity_type,
             values,
             sorted_indices: indices.into(),
         }
+    }
+
+    /// Returns the entity type for typed entities.
+    #[must_use]
+    pub fn entity_type(&self) -> Option<&'static str> {
+        self.entity_type
     }
 }
 
@@ -155,8 +352,7 @@ impl RegisterOutcome {
 }
 
 impl EntityRegistry {
-    /// Registers (or reuses) an entity for the provided attribute set and returns its key.
-    /// The boolean indicates whether a new entry was created.
+    /// Registers (or reuses) an attribute-set entity and returns its key.
     #[must_use]
     pub(crate) fn register(&mut self, attrs: impl AttributeSetHandler) -> RegisterOutcome {
         let entity = EntityAttributeSet::new(attrs);
@@ -169,9 +365,176 @@ impl EntityRegistry {
 
         let attrs = Arc::new(entity.clone());
 
-        let entity_key = self.entities.insert(EntityEntry { attrs, refs: 1 });
+        let entity_key = self.entities.insert(EntityEntry {
+            uid: Uid::new(),
+            attrs,
+            typed: None,
+            refs: 1,
+        });
         let _ = self.entities_by_signature.insert(entity, entity_key);
         RegisterOutcome::Created(entity_key)
+    }
+
+    /// Registers a typed entity and returns its key.
+    ///
+    /// Every call creates a distinct entity. `uid` overrides the generated uid
+    /// (used for the engine, whose uid is fixed before the resource is built).
+    /// `extra` carries user-configured attributes, kept as a single `custom`
+    /// map scope attribute.
+    ///
+    /// Preconditions: relationship targets are registered; at most one
+    /// `part_of` relationship.
+    pub(crate) fn register_typed(
+        &mut self,
+        entity: &dyn Entity,
+        extra: Option<BTreeMap<String, AttributeValue>>,
+        uid: Option<Uid>,
+    ) -> EntityKey {
+        let descriptor = entity.descriptor();
+        let values = entity.attribute_values();
+        assert_eq!(
+            descriptor.attributes.len(),
+            values.len(),
+            "entity descriptor attributes and values length must match"
+        );
+        let uid = uid.unwrap_or_default();
+        let mut relationships = Vec::new();
+        for (kind, target) in entity.relationships() {
+            let target_uid = self
+                .entities
+                .get(target)
+                .map(|e| e.uid)
+                .expect("relationship target must be registered");
+            relationships.push(Relationship {
+                kind,
+                target,
+                target_uid,
+            });
+        }
+        debug_assert!(
+            relationships
+                .iter()
+                .filter(|r| r.kind == RelationshipKind::PartOf)
+                .count()
+                <= 1,
+            "an entity is part_of at most one container"
+        );
+
+        let parent = relationships
+            .iter()
+            .find(|r| r.kind == RelationshipKind::PartOf)
+            .map(|r| r.target);
+
+        let mut own_scope = Vec::new();
+        if !descriptor.on_resource {
+            if descriptor.lifetime == Lifetime::Ephemeral {
+                own_scope.push((
+                    intern_key(descriptor.entity_type, "uid"),
+                    AttributeValue::String(uid.to_string()),
+                ));
+            }
+            for (field, value) in descriptor.attributes.iter().zip(values.iter()) {
+                let projected = match field.tag {
+                    AttributeTag::Scope => true,
+                    AttributeTag::Metadata => self.project_metadata,
+                };
+                if projected {
+                    own_scope.push((intern_key(descriptor.entity_type, field.key), value.clone()));
+                }
+            }
+        }
+
+        let (mut scope_keys, mut scope_values, mut data_point_attributes) =
+            match parent.and_then(|p| self.entities.get(p)) {
+                Some(parent) => (
+                    parent
+                        .attrs
+                        .descriptor
+                        .fields
+                        .iter()
+                        .map(|f| f.key)
+                        .collect::<Vec<_>>(),
+                    parent.attrs.values.to_vec(),
+                    parent
+                        .typed
+                        .as_ref()
+                        .map(|t| t.data_point_attributes.to_vec())
+                        .unwrap_or_default(),
+                ),
+                None => (Vec::new(), Vec::new(), Vec::new()),
+            };
+        // The parent's own custom attributes are not inherited.
+        if let Some(pos) = scope_keys.iter().position(|k| *k == "custom") {
+            let _ = scope_keys.remove(pos);
+            let _ = scope_values.remove(pos);
+        }
+        for (key, value) in &own_scope {
+            scope_keys.push(key);
+            scope_values.push(value.clone());
+        }
+        if let Some(extra) = extra.as_ref().filter(|m| !m.is_empty()) {
+            scope_keys.push("custom");
+            scope_values.push(AttributeValue::Map(extra.clone()));
+        }
+
+        for rel in &relationships {
+            if !rel.kind.projects_onto_data_points() {
+                continue;
+            }
+            if let Some(target) = self.entities.get(rel.target).and_then(|e| e.typed.as_ref()) {
+                data_point_attributes.extend(target.own_scope.iter().cloned());
+            }
+        }
+
+        let attrs_descriptor = intern_descriptor(descriptor.entity_type, &scope_keys, &scope_values);
+        let attrs = Arc::new(EntityAttributeSet::from_parts(
+            attrs_descriptor,
+            Some(descriptor.entity_type),
+            scope_values.into(),
+        ));
+
+        // Contained entities, and entities placed on a target, keep the target alive.
+        for rel in &relationships {
+            if rel.kind != RelationshipKind::ConnectedTo
+                && let Some(target) = self.entities.get_mut(rel.target)
+            {
+                target.refs = target.refs.saturating_add(1);
+            }
+        }
+
+        self.entities.insert(EntityEntry {
+            uid,
+            attrs,
+            typed: Some(TypedEntity {
+                descriptor,
+                values,
+                extra,
+                relationships,
+                own_scope,
+                data_point_attributes: data_point_attributes.into(),
+            }),
+            refs: 1,
+        })
+    }
+
+    /// Adds a `connected_to` relationship to an existing typed entity.
+    ///
+    /// `connected_to` is never projected onto signals, so it can be added after
+    /// registration without invalidating cached projections. This is needed
+    /// because the engine wires channels after the nodes and ports exist.
+    pub(crate) fn add_connected_to(&mut self, source: EntityKey, target: EntityKey) -> bool {
+        let Some(target_uid) = self.entities.get(target).map(|e| e.uid) else {
+            return false;
+        };
+        let Some(typed) = self.entities.get_mut(source).and_then(|e| e.typed.as_mut()) else {
+            return false;
+        };
+        typed.relationships.push(Relationship {
+            kind: RelationshipKind::ConnectedTo,
+            target,
+            target_uid,
+        });
+        true
     }
 
     /// Increments the reference count for an existing entity key.
@@ -185,7 +548,10 @@ impl EntityRegistry {
         }
     }
 
-    /// Unregisters an entity by key. Returns true if the key was found.
+    /// Releases one reference on an entity. Returns true if the key was found.
+    ///
+    /// When the count reaches zero the entity is removed, releasing the
+    /// references it holds on its `part_of`, `runs_on`, and `member_of` targets.
     #[must_use]
     pub fn unregister(&mut self, entity_key: EntityKey) -> bool {
         let Some(entry) = self.entities.get_mut(entity_key) else {
@@ -198,7 +564,18 @@ impl EntityRegistry {
         }
 
         let entry = self.entities.remove(entity_key).expect("entry exists");
-        let _ = self.entities_by_signature.remove(entry.attrs.as_ref());
+        match entry.typed {
+            None => {
+                let _ = self.entities_by_signature.remove(entry.attrs.as_ref());
+            }
+            Some(typed) => {
+                for rel in typed.relationships {
+                    if rel.kind != RelationshipKind::ConnectedTo {
+                        let _ = self.unregister(rel.target);
+                    }
+                }
+            }
+        }
         true
     }
 
@@ -214,19 +591,35 @@ impl EntityRegistry {
         self.len() == 0
     }
 
-    /// Returns a reference to the attribute set for the given key, if it exists.
+    /// Returns a reference to the projected scope attributes for the given key.
     #[must_use]
     pub fn get(&self, key: EntityKey) -> Option<&EntityAttributeSet> {
         self.entities.get(key).map(|entry| entry.attrs.as_ref())
     }
 
-    /// Returns a shared attribute set handle for the given key, if it exists.
+    /// Returns a shared handle on the projected scope attributes for the given key.
     #[must_use]
     pub fn get_shared(&self, key: EntityKey) -> Option<Arc<EntityAttributeSet>> {
         self.entities.get(key).map(|entry| entry.attrs.clone())
     }
 
-    /// Visits all registered entities.
+    /// Returns the uid of an entity.
+    #[must_use]
+    pub fn uid(&self, key: EntityKey) -> Option<Uid> {
+        self.entities.get(key).map(|entry| entry.uid)
+    }
+
+    /// Returns the data point attributes projected onto every metric of the
+    /// entity (from `runs_on` and `member_of`, inherited through `part_of`).
+    #[must_use]
+    pub fn data_point_attributes(&self, key: EntityKey) -> Option<Arc<[(&'static str, AttributeValue)]>> {
+        self.entities
+            .get(key)
+            .and_then(|entry| entry.typed.as_ref())
+            .map(|t| t.data_point_attributes.clone())
+    }
+
+    /// Visits all registered entities' scope attributes.
     pub fn visit_entities<F>(&self, mut f: F)
     where
         F: FnMut(EntityKey, &dyn AttributeSetHandler),
@@ -234,6 +627,130 @@ impl EntityRegistry {
         for (key, attrs) in self.entities.iter() {
             f(key, attrs.attrs.as_ref());
         }
+    }
+
+    /// Visits every entity as an [`EntityView`], in registration order.
+    pub fn visit_entity_views<F>(&self, mut f: F)
+    where
+        F: FnMut(EntityView<'_>),
+    {
+        let mut entries: Vec<&EntityEntry> = self.entities.values().collect();
+        entries.sort_by_key(|e| e.uid);
+        for entry in entries {
+            let view = match &entry.typed {
+                Some(typed) => {
+                    let mut attributes: Vec<(&'static str, &AttributeValue)> = typed
+                        .descriptor
+                        .attributes
+                        .iter()
+                        .map(|f| f.key)
+                        .zip(typed.values.iter())
+                        .collect();
+                    if let Some(extra) = &typed.extra
+                        && !extra.is_empty()
+                    {
+                        // The `custom` map is the last scope value when present.
+                        if let Some(value) = entry.attrs.values.last() {
+                            attributes.push(("custom", value));
+                        }
+                    }
+                    EntityView {
+                        uid: entry.uid,
+                        entity_type: typed.descriptor.entity_type,
+                        attributes,
+                        relationships: typed
+                            .relationships
+                            .iter()
+                            .map(|r| (r.kind, r.target_uid))
+                            .collect(),
+                    }
+                }
+                None => EntityView {
+                    uid: entry.uid,
+                    entity_type: entry.attrs.descriptor.name,
+                    attributes: entry
+                        .attrs
+                        .descriptor
+                        .fields
+                        .iter()
+                        .map(|f| f.key)
+                        .zip(entry.attrs.values.iter())
+                        .collect(),
+                    relationships: Vec::new(),
+                },
+            };
+            f(view);
+        }
+    }
+}
+
+/// Interns `<entity_type>.<key>` as a `'static` string.
+fn intern_key(entity_type: &str, key: &str) -> &'static str {
+    static KEYS: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
+    let joined = format!("{entity_type}.{key}");
+    let mut keys = KEYS.lock();
+    if let Some(existing) = keys.get(joined.as_str()) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(joined.into_boxed_str());
+    let _ = keys.insert(leaked);
+    leaked
+}
+
+/// Interns a scope attributes descriptor for a given entity type and key list.
+///
+/// The set of distinct key lists is bounded by the entity types (times
+/// with/without custom attributes), so leaking one descriptor per list is fine.
+fn intern_descriptor(
+    entity_type: &'static str,
+    keys: &[&'static str],
+    values: &[AttributeValue],
+) -> &'static AttributesDescriptor {
+    type DescriptorKey = (&'static str, Vec<(&'static str, u8)>);
+    static DESCRIPTORS: LazyLock<Mutex<HashMap<DescriptorKey, &'static AttributesDescriptor>>> =
+        LazyLock::new(Default::default);
+    let fields: Vec<(&'static str, AttributeValueType)> = keys
+        .iter()
+        .zip(values.iter())
+        .map(|(k, v)| (*k, value_type(v)))
+        .collect();
+    let lookup: DescriptorKey = (
+        entity_type,
+        fields
+            .iter()
+            .map(|(k, t)| (*k, attribute_value_type_rank(*t)))
+            .collect(),
+    );
+    let mut descriptors = DESCRIPTORS.lock();
+    if let Some(existing) = descriptors.get(&lookup) {
+        return existing;
+    }
+    let fields: &'static [AttributeField] = Box::leak(
+        fields
+            .into_iter()
+            .map(|(key, r#type)| AttributeField {
+                key,
+                r#type,
+                brief: "",
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let descriptor: &'static AttributesDescriptor = Box::leak(Box::new(AttributesDescriptor {
+        name: entity_type,
+        fields,
+    }));
+    let _ = descriptors.insert(lookup, descriptor);
+    descriptor
+}
+
+const fn value_type(value: &AttributeValue) -> AttributeValueType {
+    match value {
+        AttributeValue::String(_) => AttributeValueType::String,
+        AttributeValue::Int(_) | AttributeValue::UInt(_) => AttributeValueType::Int,
+        AttributeValue::Double(_) => AttributeValueType::Double,
+        AttributeValue::Boolean(_) => AttributeValueType::Boolean,
+        AttributeValue::Map(_) => AttributeValueType::Map,
     }
 }
 
@@ -290,6 +807,195 @@ fn attribute_value_equal(left: &AttributeValue, right: &AttributeValue) -> bool 
         (AttributeValue::Boolean(a), AttributeValue::Boolean(b)) => a == b,
         (AttributeValue::Map(a), AttributeValue::Map(b)) => a == b,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::*;
+    use crate::registry::{EngineEntity, TelemetryRegistryHandle};
+    use otel_arrow_dfe_telemetry_macros::entity;
+    use std::borrow::Cow;
+
+    #[entity(type = "core", lifetime = "stable")]
+    struct Core {
+        #[scope]
+        id: u64,
+    }
+
+    #[entity(type = "pipeline", lifetime = "ephemeral")]
+    struct Pipeline {
+        #[scope]
+        id: Cow<'static, str>,
+        #[part_of]
+        engine: EntityKey,
+    }
+
+    #[entity(type = "pipeline_instance", lifetime = "ephemeral")]
+    struct PipelineInstance {
+        #[metadata]
+        deployment_generation: u64,
+        #[part_of]
+        pipeline: EntityKey,
+        #[runs_on]
+        core: EntityKey,
+    }
+
+    #[entity(type = "node", lifetime = "stable")]
+    struct Node {
+        #[scope]
+        id: Cow<'static, str>,
+        #[metadata]
+        urn: Cow<'static, str>,
+        #[part_of]
+        pipeline_instance: EntityKey,
+        #[connected_to]
+        peers: Vec<EntityKey>,
+    }
+
+    fn scope_map(registry: &EntityRegistry, key: EntityKey) -> Vec<(String, String)> {
+        registry
+            .get(key)
+            .expect("registered")
+            .iter_attributes()
+            .map(|(k, v)| (k.to_owned(), v.to_string_value()))
+            .collect()
+    }
+
+    fn chain(registry: &mut EntityRegistry) -> (EntityKey, EntityKey, EntityKey, EntityKey) {
+        let engine = registry.register_typed(&EngineEntity {}, None, None);
+        let core = registry.register_typed(&Core { id: 3 }, None, None);
+        let pipeline = registry.register_typed(
+            &Pipeline {
+                id: "main".into(),
+                engine,
+            },
+            None,
+            None,
+        );
+        let instance = registry.register_typed(
+            &PipelineInstance {
+                deployment_generation: 2,
+                pipeline,
+                core,
+            },
+            None,
+            None,
+        );
+        (engine, core, pipeline, instance)
+    }
+
+    /// Scenario: a node is registered under a pipeline instance that runs on a core.
+    /// Guarantees: the scope is the part_of chain (uids of ephemeral entities,
+    /// prefixed scope attributes, no metadata, nothing from the resource-level
+    /// engine), and core.id is a data point attribute.
+    #[test]
+    fn projects_scope_and_data_point_attributes() {
+        let mut registry = EntityRegistry::default();
+        registry.project_metadata = false;
+        let (_, _, pipeline, instance) = chain(&mut registry);
+        let node = registry.register_typed(
+            &Node {
+                id: "batch".into(),
+                urn: "urn:test".into(),
+                pipeline_instance: instance,
+                peers: Vec::new(),
+            },
+            None,
+            None,
+        );
+        let scope = scope_map(&registry, node);
+        let keys: Vec<&str> = scope.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["pipeline.uid", "pipeline.id", "pipeline_instance.uid", "node.id"]
+        );
+        assert_eq!(scope[0].1, registry.uid(pipeline).unwrap().to_string());
+        assert_eq!(scope[3].1, "batch");
+        assert_eq!(registry.get(node).unwrap().entity_type(), Some("node"));
+
+        let dp = registry.data_point_attributes(node).expect("typed");
+        assert_eq!(dp.len(), 1);
+        assert_eq!(dp[0].0, "core.id");
+        assert_eq!(dp[0].1.to_string_value(), "3");
+    }
+
+    /// Scenario: two identical entities are registered.
+    /// Guarantees: they are distinct entities with distinct uids and scopes.
+    #[test]
+    fn typed_entities_are_never_deduplicated() {
+        let mut registry = EntityRegistry::default();
+        let a = registry.register_typed(&Core { id: 1 }, None, None);
+        let b = registry.register_typed(&Core { id: 1 }, None, None);
+        assert_ne!(a, b);
+        assert_ne!(registry.uid(a), registry.uid(b));
+        assert_eq!(registry.len(), 2);
+    }
+
+    /// Scenario: a container is unregistered by its owner while a contained entity lives.
+    /// Guarantees: the container stays until the contained entity is removed.
+    #[test]
+    fn contained_entities_keep_their_container_alive() {
+        let mut registry = EntityRegistry::default();
+        let (engine, core, pipeline, instance) = chain(&mut registry);
+        assert!(registry.unregister(pipeline));
+        assert!(registry.unregister(core));
+        assert!(registry.get(pipeline).is_some());
+        assert!(registry.unregister(instance));
+        assert!(registry.get(instance).is_none());
+        assert!(registry.get(pipeline).is_none());
+        assert!(registry.get(core).is_none());
+        assert!(registry.get(engine).is_some());
+    }
+
+    /// Scenario: a connected_to relationship is added after registration and
+    /// custom attributes are supplied.
+    /// Guarantees: the view lists unprefixed attributes, custom, and relationships by uid.
+    #[test]
+    fn entity_views_list_attributes_and_relationships() {
+        let mut registry = EntityRegistry::default();
+        let (_, core, _, instance) = chain(&mut registry);
+        let mut custom = BTreeMap::new();
+        let _ = custom.insert("team".to_owned(), AttributeValue::String("obs".into()));
+        let node = registry.register_typed(
+            &Node {
+                id: "recv".into(),
+                urn: "urn:test".into(),
+                pipeline_instance: instance,
+                peers: Vec::new(),
+            },
+            Some(custom),
+            None,
+        );
+        assert!(registry.add_connected_to(node, core));
+        let scope = scope_map(&registry, node);
+        assert_eq!(scope.last().unwrap().0, "custom");
+
+        let mut found = false;
+        registry.visit_entity_views(|view| {
+            if view.entity_type != "node" {
+                return;
+            }
+            found = true;
+            let keys: Vec<&str> = view.attributes.iter().map(|(k, _)| *k).collect();
+            assert_eq!(keys, ["id", "urn", "custom"]);
+            let kinds: Vec<&str> = view.relationships.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(kinds, ["part_of", "connected_to"]);
+            assert_eq!(view.relationships[1].1, registry.uid(core).unwrap());
+        });
+        assert!(found);
+    }
+
+    /// Scenario: the engine entity is requested twice from a registry handle.
+    /// Guarantees: it is registered once with the uid fixed at registry creation.
+    #[test]
+    fn engine_entity_uses_fixed_uid() {
+        let handle = TelemetryRegistryHandle::new();
+        let a = handle.engine_entity();
+        let b = handle.engine_entity();
+        assert_eq!(a, b);
+        assert_eq!(handle.entity_uid(a), Some(handle.engine_uid()));
+        assert_eq!(handle.entity_type(a), Some("engine"));
     }
 }
 

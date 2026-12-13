@@ -37,6 +37,7 @@ tokio-util = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 slotmap = { workspace = true }
+uuid = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }

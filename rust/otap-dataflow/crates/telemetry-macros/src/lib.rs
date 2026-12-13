@@ -1649,3 +1649,241 @@ mod tests {
         }
     }
 }
+
+/// Declares a typed DFE entity (RFC 0012).
+///
+/// ```ignore
+/// #[entity(type = "node", lifetime = "stable")]
+/// struct Node {
+///     #[scope]
+///     id: Cow<'static, str>,
+///     #[metadata]
+///     urn: Cow<'static, str>,
+///     #[part_of]
+///     pipeline_instance: EntityKey,
+/// }
+/// ```
+///
+/// Container arguments: `type = "..."`, `lifetime = "stable" | "ephemeral"`,
+/// and the optional flag `resource` for entities carried on the signal
+/// resource instead of scopes.
+///
+/// Field tags: `#[scope]` and `#[metadata]` mark attributes (the tags only
+/// determine how the attribute maps onto OTel signals); `#[part_of]`,
+/// `#[runs_on]`, and `#[member_of]` mark relationships holding exactly one
+/// `EntityKey`; `#[connected_to]` may hold an `EntityKey`, an
+/// `Option<EntityKey>`, or a `Vec<EntityKey>`.
+#[proc_macro_attribute]
+pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match expand_entity(proc_macro2::TokenStream::from(attr), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+fn expand_entity(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let mut entity_type: Option<String> = None;
+    let mut lifetime: Option<String> = None;
+    let mut on_resource = false;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("type") {
+            entity_type = Some(meta.value()?.parse::<LitStr>()?.value());
+            Ok(())
+        } else if meta.path.is_ident("lifetime") {
+            lifetime = Some(meta.value()?.parse::<LitStr>()?.value());
+            Ok(())
+        } else if meta.path.is_ident("resource") {
+            on_resource = true;
+            Ok(())
+        } else {
+            Err(meta.error("unsupported entity argument; expected `type`, `lifetime`, or `resource`"))
+        }
+    });
+    syn::parse::Parser::parse2(parser, attr)?;
+
+    let mut s: ItemStruct = syn::parse2(item)?;
+    let entity_type = entity_type
+        .ok_or_else(|| syn::Error::new(s.span(), "missing `type = \"...\"` argument"))?;
+    let root = telemetry_crate_root();
+    let lifetime = match lifetime.as_deref() {
+        Some("stable") => quote!(#root::entity::Lifetime::Stable),
+        Some("ephemeral") => quote!(#root::entity::Lifetime::Ephemeral),
+        _ => {
+            return Err(syn::Error::new(
+                s.span(),
+                "expected `lifetime = \"stable\"` or `lifetime = \"ephemeral\"`",
+            ));
+        }
+    };
+
+    let value_type_path = quote!(#root::descriptor::AttributeValueType);
+    let attr_value_path = quote!(#root::attributes::AttributeValue);
+    let attr_enum_path = quote!(#root::attributes::AttributeEnum);
+    let kind_path = quote!(#root::entity::RelationshipKind);
+
+    let mut fields_desc = Vec::new();
+    let mut values = Vec::new();
+    let mut relationships = Vec::new();
+
+    let Fields::Named(named) = &mut s.fields else {
+        return Err(syn::Error::new(s.span(), "#[entity] requires named fields"));
+    };
+    for field in named.named.iter_mut() {
+        let ident = field.ident.clone().expect("named field");
+        let mut tag: Option<proc_macro2::TokenStream> = None;
+        let mut relationship: Option<(proc_macro2::TokenStream, bool)> = None;
+        let mut brief = String::new();
+        field.attrs.retain(|a| {
+            let path = a.path();
+            if path.is_ident("scope") {
+                tag = Some(quote!(#root::entity::AttributeTag::Scope));
+                false
+            } else if path.is_ident("metadata") {
+                tag = Some(quote!(#root::entity::AttributeTag::Metadata));
+                false
+            } else if path.is_ident("part_of") {
+                relationship = Some((quote!(#kind_path::PartOf), false));
+                false
+            } else if path.is_ident("runs_on") {
+                relationship = Some((quote!(#kind_path::RunsOn), false));
+                false
+            } else if path.is_ident("member_of") {
+                relationship = Some((quote!(#kind_path::MemberOf), false));
+                false
+            } else if path.is_ident("connected_to") {
+                relationship = Some((quote!(#kind_path::ConnectedTo), true));
+                false
+            } else {
+                if path.is_ident("doc")
+                    && let syn::Meta::NameValue(nv) = &a.meta
+                    && let syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    }) = &nv.value
+                {
+                    if !brief.is_empty() {
+                        brief.push(' ');
+                    }
+                    brief.push_str(s.value().trim());
+                }
+                true
+            }
+        });
+
+        let last_segment = match &field.ty {
+            syn::Type::Path(tp) => tp.path.segments.last().cloned(),
+            _ => None,
+        };
+        let Some(seg) = last_segment else {
+            return Err(syn::Error::new(field.ty.span(), "unsupported entity field type"));
+        };
+        let ty_name = seg.ident.to_string();
+
+        if let Some((kind, multi_allowed)) = relationship {
+            let push = match ty_name.as_str() {
+                "EntityKey" => quote!(out.push((#kind, self.#ident));),
+                "Option" | "Vec" if !multi_allowed => {
+                    return Err(syn::Error::new(
+                        field.ty.span(),
+                        "only `connected_to` relationships may hold an Option or a Vec; \
+                         part_of, runs_on, and member_of target exactly one entity",
+                    ));
+                }
+                "Option" => quote!(if let Some(target) = self.#ident { out.push((#kind, target)); }),
+                "Vec" => quote!(for target in &self.#ident { out.push((#kind, *target)); }),
+                _ => {
+                    return Err(syn::Error::new(
+                        field.ty.span(),
+                        "relationship fields must be `EntityKey` (or Option/Vec for connected_to)",
+                    ));
+                }
+            };
+            relationships.push(push);
+            continue;
+        }
+
+        let Some(tag) = tag else {
+            return Err(syn::Error::new(
+                ident.span(),
+                "entity fields must be tagged #[scope], #[metadata], #[part_of], #[runs_on], \
+                 #[member_of], or #[connected_to]",
+            ));
+        };
+        let (value_type, value) = match ty_name.as_str() {
+            "String" => (
+                quote!(#value_type_path::String),
+                quote!(#attr_value_path::String(self.#ident.clone())),
+            ),
+            "Cow" => (
+                quote!(#value_type_path::String),
+                quote!(#attr_value_path::String(self.#ident.to_string())),
+            ),
+            "u8" | "u16" | "u32" | "u64" | "usize" => (
+                quote!(#value_type_path::Int),
+                quote!(#attr_value_path::UInt(self.#ident as u64)),
+            ),
+            "i8" | "i16" | "i32" | "i64" | "isize" => (
+                quote!(#value_type_path::Int),
+                quote!(#attr_value_path::Int(self.#ident as i64)),
+            ),
+            "f32" | "f64" => (
+                quote!(#value_type_path::Double),
+                quote!(#attr_value_path::Double(self.#ident as f64)),
+            ),
+            "bool" => (
+                quote!(#value_type_path::Boolean),
+                quote!(#attr_value_path::Boolean(self.#ident)),
+            ),
+            _ => (
+                quote!(#value_type_path::String),
+                quote!(#attr_value_path::String(#attr_enum_path::as_str(self.#ident).to_string())),
+            ),
+        };
+        let key = ident.to_string();
+        fields_desc.push(quote! {
+            #root::entity::EntityAttributeField {
+                key: #key,
+                tag: #tag,
+                r#type: #value_type,
+                brief: #brief,
+            }
+        });
+        values.push(value);
+    }
+
+    let struct_ident = &s.ident;
+    let value_count = values.len();
+    Ok(quote! {
+        #s
+
+        impl #root::entity::Entity for #struct_ident {
+            fn descriptor(&self) -> &'static #root::entity::EntityDescriptor {
+                static DESCRIPTOR: #root::entity::EntityDescriptor = #root::entity::EntityDescriptor {
+                    entity_type: #entity_type,
+                    lifetime: #lifetime,
+                    on_resource: #on_resource,
+                    attributes: &[#(#fields_desc),*],
+                };
+                &DESCRIPTOR
+            }
+
+            fn attribute_values(&self) -> ::std::vec::Vec<#attr_value_path> {
+                let mut values = ::std::vec::Vec::with_capacity(#value_count);
+                #(values.push(#values);)*
+                values
+            }
+
+            fn relationships(
+                &self,
+            ) -> ::std::vec::Vec<(#kind_path, #root::registry::EntityKey)> {
+                #[allow(unused_mut)]
+                let mut out = ::std::vec::Vec::new();
+                #(#relationships)*
+                out
+            }
+        }
+    })
+}

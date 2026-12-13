@@ -576,8 +576,15 @@ fn append_prepared_scope<'a>(
     metric_set: &'a MetricSetExport,
     incoming: PreparedScope<'a>,
 ) {
+    // Typed entities: every metric set of the entity shares one scope, keyed
+    // by the entity's scope attributes allocation. Attribute-set entities keep
+    // one scope per metric set descriptor.
     let identity = (
-        std::ptr::from_ref(metric_set.descriptor) as usize,
+        if metric_set.attributes.entity_type().is_some() {
+            0
+        } else {
+            std::ptr::from_ref(metric_set.descriptor) as usize
+        },
         Arc::as_ptr(&metric_set.attributes) as usize,
     );
     if let Some(index) = identities.get(&identity).copied() {
@@ -734,7 +741,10 @@ where
         .collect::<SmallVec<[&MetricView; 4]>>();
     let scope_streams = collisions
         .entry(ScopeIdentity {
-            name: metric_set.descriptor.name,
+            name: metric_set
+                .attributes
+                .entity_type()
+                .unwrap_or(metric_set.descriptor.name),
             attributes: metric_set.attributes.clone(),
         })
         .or_insert_with(|| HashMap::with_capacity(metric_set.values.len()));
@@ -766,7 +776,10 @@ fn view_matches_scope(view: &MetricView, metric_set: &MetricSetExport) -> bool {
     view.selector
         .scope_name
         .as_deref()
-        .is_none_or(|selector| selector == metric_set.descriptor.name)
+        .is_none_or(|selector| {
+            selector == metric_set.descriptor.name
+                || metric_set.attributes.entity_type() == Some(selector)
+        })
         && view
             .selector
             .scope_attributes
@@ -821,7 +834,10 @@ fn build_prepared_scope<'a>(
     metrics: Vec<PreparedMetric<'a>>,
 ) -> PreparedScope<'a> {
     PreparedScope {
-        name: metric_set.descriptor.name,
+        name: metric_set
+            .attributes
+            .entity_type()
+            .unwrap_or(metric_set.descriptor.name),
         attributes: &metric_set.attributes,
         metrics,
     }

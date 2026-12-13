@@ -51,7 +51,7 @@ def load_run(run_dir: Path) -> dict:
         series.add((scope_key, p["metric"], tuple(sorted(p["attrs"].items()))))
         metric_names[p["metric"]] += 1
 
-    queue_depth = [p for p in points if p["metric"].endswith("queue_depth")]
+    queue_depth = [p for p in points if p["metric"].replace("_", ".").endswith("queue.depth")]
     dp_attr_bytes = sum(len(k) + len(v) for p in points for k, v in p["attrs"].items())
 
     run = {
