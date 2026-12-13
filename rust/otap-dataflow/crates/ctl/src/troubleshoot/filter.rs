@@ -203,6 +203,8 @@ fn filter_full_metric_set(
         name: metric_set.name.clone(),
         brief: metric_set.brief.clone(),
         attributes: metric_set.attributes.clone(),
+        entity_type: metric_set.entity_type.clone(),
+        entity_uid: metric_set.entity_uid.clone(),
         metrics,
     })
 }

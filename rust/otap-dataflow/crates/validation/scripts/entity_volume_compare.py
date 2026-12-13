@@ -51,6 +51,22 @@ def load_run(run_dir: Path) -> dict:
         series.add((scope_key, p["metric"], tuple(sorted(p["attrs"].items()))))
         metric_names[p["metric"]] += 1
 
+    # Distinct series over the whole run (every export window). uid values
+    # differ between runs; replace each by its order of first appearance.
+    uid_rank = {}
+    run_series = set()
+    run_scopes = set()
+    for line in (run_dir / "points.jsonl").open():
+        p = json.loads(line)
+        scope_attrs = []
+        for k, v in sorted(p["scope_attrs"].items()):
+            if k.endswith(".uid"):
+                v = uid_rank.setdefault(v, f"uid{len(uid_rank)}")
+            scope_attrs.append((k, v))
+        scope_key = (p["scope"], tuple(scope_attrs))
+        run_scopes.add(scope_key)
+        run_series.add((scope_key, p["metric"], tuple(sorted(p["attrs"].items()))))
+
     queue_depth = [p for p in points if p["metric"].replace("_", ".").endswith("queue.depth")]
     dp_attr_bytes = sum(len(k) + len(v) for p in points for k, v in p["attrs"].items())
 
@@ -64,6 +80,8 @@ def load_run(run_dir: Path) -> dict:
         "scope_attr_bytes": scope_attr_bytes,
         "dp_attr_bytes": dp_attr_bytes,
         "queue_depth_points": len(queue_depth),
+        "run_series": len(run_series),
+        "run_scopes": len(run_scopes),
         "_metric_names": metric_names,
         "_scope_kv": scope_kv,
         "_scope_names": collections.Counter(s[0] for s in scopes),
@@ -91,6 +109,8 @@ NUMERIC = [
     ("scopes", "Scopes"),
     ("metric_names", "Distinct metric names"),
     ("series", "Distinct series"),
+    ("run_series", "Distinct series (whole run)"),
+    ("run_scopes", "Distinct scopes (whole run)"),
     ("points", "Data points"),
     ("scope_attr_bytes", "Scope attribute bytes (k+v, once per scope)"),
     ("dp_attr_bytes", "Data point attribute bytes (k+v)"),

@@ -66,6 +66,12 @@ pub struct MetricSetWithMetadata {
     pub brief: String,
     /// Attributes.
     pub attributes: BTreeMap<String, AttributeValue>,
+    /// Type of the entity the metric set belongs to (RFC 0012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    /// Uid of the entity the metric set belongs to; joins with `/api/v1/entities`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_uid: Option<String>,
     /// Individual metrics.
     pub metrics: Vec<MetricDataPoint>,
 }
