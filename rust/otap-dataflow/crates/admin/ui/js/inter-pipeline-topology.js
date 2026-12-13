@@ -1,11 +1,6 @@
 // Inter-pipeline topic topology derivation and query helpers.
 // Builds deterministic upstream/downstream relationships for selectors and DAG scope.
-import {
-  getPipelineGroupId,
-  getPipelineId,
-  makePipelineSelectionKey,
-  normalizeAttributes,
-} from "./pipeline-utils.js";
+import { normalizeAttributes } from "./pipeline-utils.js";
 const EMPTY_PIPELINE_INTERCONNECT = Object.freeze({
   hasTopicExporters: false,
   hasTopicReceivers: false,
@@ -48,26 +43,28 @@ function sortEdgeRef(a, b) {
   });
 }
 
-function resolveTopicName(attrs) {
-  const value = attrs.topic;
-  return value != null && value !== "" ? String(value) : "";
+// Topics are not entities: the topic is a data point attribute of the topic
+// exporter/receiver node metrics, and the node comes from the entity context.
+function resolveTopicName(set) {
+  for (const metric of set.metrics || []) {
+    const topic = normalizeAttributes(metric.attributes || {}).topic;
+    if (topic) return String(topic);
+  }
+  return "";
 }
 
 function buildTopicEndpoint(set, role) {
-  const attrs = normalizeAttributes(set.attributes || {});
-  const topic = resolveTopicName(attrs);
-  const pipelineId = getPipelineId(attrs);
-  if (!topic || !pipelineId) return null;
-
-  const groupId = getPipelineGroupId(attrs);
+  const context = set.context;
+  const topic = resolveTopicName(set);
+  if (!topic || !context?.pipelineKey || context.entityType !== "node") return null;
   return {
     role,
     topic,
-    processInstanceId: attrs["process.instance.id"] || "",
-    pipelineKey: makePipelineSelectionKey(groupId, pipelineId),
-    groupId,
-    pipelineId,
-    nodeId: attrs["node.id"] || "",
+    processInstanceId: "",
+    pipelineKey: context.pipelineKey,
+    groupId: context.groupId,
+    pipelineId: context.pipelineId,
+    nodeId: context.nodeId,
   };
 }
 

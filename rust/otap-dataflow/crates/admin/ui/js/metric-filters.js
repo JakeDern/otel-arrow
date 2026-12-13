@@ -1,9 +1,6 @@
 // Metric-set filtering and aggregation for selector-scoped views.
 // Handles per-core collapse and metric aggregation semantics.
-import {
-  getPipelineSelectionKeyFromAttrs,
-  normalizeAttributes,
-} from "./pipeline-utils.js";
+import { normalizeAttributes } from "./pipeline-utils.js";
 
 // Filter and aggregate metric sets for selector-scoped views.
 // When "all cores" is selected, aggregation removes per-core/thread dimensions
@@ -34,32 +31,40 @@ function getAggregationMode(metric) {
 export function aggregateMetricSets(metricSets) {
   const groups = new Map();
   metricSets.forEach((set) => {
+    // Instances of a pipeline on different cores differ only by their
+    // pipeline_instance uid; collapse them on the entity's pipeline-level path.
     const attrs = normalizeAttributes(set.attributes || {});
     const mergedAttrs = { ...attrs };
-    delete mergedAttrs["core.id"];
-    delete mergedAttrs["numa.node.id"];
-    delete mergedAttrs["thread.id"];
+    delete mergedAttrs["pipeline_instance.uid"];
+    const context = set.context || null;
     const attrEntries = Object.entries(mergedAttrs).sort(([a], [b]) =>
       a.localeCompare(b)
     );
-    const key = `${set.name}::${JSON.stringify(attrEntries)}`;
+    const key = `${set.name}::${context?.entityType || ""}::${JSON.stringify(attrEntries)}`;
     let group = groups.get(key);
     if (!group) {
       group = {
         name: set.name,
         attributes: mergedAttrs,
+        context: context ? { ...context, instanceUid: "", coreId: null } : null,
         metrics: new Map(),
       };
       groups.set(key, group);
     }
     (set.metrics || []).forEach((metric) => {
-      const metricName = metric.name;
-      if (!metricName) return;
+      // Data points of one metric differ by their data point attributes
+      // (e.g. node.id/port.id on channel metrics, core.id is dropped).
+      const dpAttrs = normalizeAttributes(metric.attributes || {});
+      delete dpAttrs["core.id"];
+      const metricName = `${metric.name}::${JSON.stringify(
+        Object.entries(dpAttrs).sort(([a], [b]) => a.localeCompare(b))
+      )}`;
+      if (!metric.name) return;
       const existing = group.metrics.get(metricName);
       if (typeof metric.value !== "number" || !Number.isFinite(metric.value)) {
         if (!existing) {
           group.metrics.set(metricName, {
-            metric: { ...metric },
+            metric: { ...metric, attributes: dpAttrs },
             sum: 0,
             count: 0,
             mode: getAggregationMode(metric),
@@ -72,7 +77,7 @@ export function aggregateMetricSets(metricSets) {
       const entry =
         existing ||
         {
-          metric: { ...metric },
+          metric: { ...metric, attributes: dpAttrs },
           sum: 0,
           count: 0,
           mode,
@@ -100,6 +105,7 @@ export function aggregateMetricSets(metricSets) {
     aggregated.push({
       name: group.name,
       attributes: group.attributes,
+      context: group.context,
       metrics,
     });
   });
@@ -111,9 +117,8 @@ export function filterMetricSets(
   { selectedPipelineKey = null, selectedCoreId = null, coreAllId = "__all__" } = {}
 ) {
   const filtered = metricSets.filter((set) => {
-    const attrs = normalizeAttributes(set.attributes || {});
-    const pipelineKey = getPipelineSelectionKeyFromAttrs(attrs);
-    const coreId = attrs["core.id"];
+    const pipelineKey = set.context?.pipelineKey ?? null;
+    const coreId = set.context?.coreId ?? null;
     if (selectedPipelineKey && pipelineKey !== selectedPipelineKey) {
       return false;
     }
@@ -142,8 +147,7 @@ export function getDagMetricSets(
   }
 
   const scoped = metricSets.filter((set) => {
-    const attrs = normalizeAttributes(set.attributes || {});
-    const pipelineKey = getPipelineSelectionKeyFromAttrs(attrs);
+    const pipelineKey = set.context?.pipelineKey;
     return pipelineKey && dagScope.pipelineKeys.has(pipelineKey);
   });
   return aggregateMetricSets(scoped);

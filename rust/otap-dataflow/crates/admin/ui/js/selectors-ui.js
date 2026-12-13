@@ -2,7 +2,6 @@
 // Keeps selector/overlay/status icon rendering logic isolated from app state
 // management while enforcing DOM escaping for dynamic values.
 import { escapeAttr, escapeHtml } from "./dom-safety.js";
-import { normalizeAttributes } from "./pipeline-utils.js";
 
 // UI rendering helpers for pipeline/core selectors and status badges.
 // Encapsulates DOM generation and escaping while caller-owned state drives
@@ -260,8 +259,8 @@ export function buildCoreUsage(metricSets) {
   const counts = new Map();
   metricSets.forEach((set) => {
     if (set.name !== "pipeline") return;
-    const attrs = normalizeAttributes(set.attributes || {});
-    const coreId = attrs["core.id"];
+    // The core a pipeline instance runs on comes from its entity context.
+    const coreId = set.context?.coreId;
     if (!coreId) return;
     const metric = (set.metrics || []).find((m) => m.name === "cpu.utilization");
     if (!metric || typeof metric.value !== "number") return;

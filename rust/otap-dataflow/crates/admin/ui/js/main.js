@@ -11,13 +11,17 @@
   import { buildMetricsCandidates } from "./metrics-api.js";
   import {
     formatPipelineGroupLabel,
-    getPipelineGroupId,
-    getPipelineId,
-    getPipelineSelectionKeyFromAttrs,
-    makePipelineSelectionKey,
     normalizeAttributes,
     resolveSelectedCoreId,
   } from "./pipeline-utils.js";
+  import {
+    buildEntityModel,
+    coresOfPipeline,
+    fetchEntities,
+    hasUnknownEntities,
+    joinMetricSets,
+    listPipelines,
+  } from "./entity-model.js";
   import { deriveEngineCardValues, extractEngineSummary } from "./engine-metrics.js";
   import { escapeAttr, escapeHtml } from "./dom-safety.js";
   import {
@@ -382,6 +386,11 @@
   let selectedPipelineKey = null;
   let selectedCoreId = null;
   let lastMetricSets = [];
+  // Entity model from /api/v1/entities; refreshed when metrics reference an
+  // unknown entity, and periodically.
+  let entityModel = null;
+  let entitiesFetchedAtMs = 0;
+  const ENTITY_REFRESH_MS = 10000;
   let interPipelineTopology = createEmptyInterPipelineTopology();
   // Derived inter-pipeline state for the currently selected pipeline (future side-panel usage).
   let selectedPipelineInterconnect = null;
@@ -1697,18 +1706,7 @@
   }
 
   function updateFilterSelectors(metricSets) {
-    const pipelineEntries = new Map();
-    metricSets.forEach((set) => {
-      const attrs = normalizeAttributes(set.attributes || {});
-      const pipelineId = getPipelineId(attrs);
-      if (!pipelineId) return;
-      const groupId = getPipelineGroupId(attrs);
-      const key = makePipelineSelectionKey(groupId, pipelineId);
-      if (!pipelineEntries.has(key)) {
-        pipelineEntries.set(key, { key, groupId, pipelineId });
-      }
-    });
-    const sortedPipelineEntries = Array.from(pipelineEntries.values()).sort((a, b) => {
+    const sortedPipelineEntries = listPipelines(entityModel).sort((a, b) => {
       const groupCmp = (a.groupId || "").localeCompare(b.groupId || "", undefined, {
         numeric: true,
         sensitivity: "base",
@@ -1792,16 +1790,11 @@
     }
     refreshPipelineSelectorStatusDecorations();
 
-    const pipelineFiltered = metricSets
-      .map((set) => ({ set, attrs: normalizeAttributes(set.attributes || {}) }))
-      .filter(
-        (entry) =>
-          getPipelineSelectionKeyFromAttrs(entry.attrs) === selectedPipelineKey
-      );
-    const coreIds = Array.from(
-      new Set(pipelineFiltered.map((entry) => entry.attrs["core.id"]).filter((id) => id))
-    ).sort((a, b) => Number(a) - Number(b));
-    const usageMap = buildCoreUsage(pipelineFiltered.map((entry) => entry.set));
+    const pipelineFiltered = metricSets.filter(
+      (set) => set.context?.pipelineKey === selectedPipelineKey
+    );
+    const coreIds = coresOfPipeline(entityModel, selectedPipelineKey);
+    const usageMap = buildCoreUsage(pipelineFiltered);
     lastCoreUsage = usageMap;
     lastCoreUsageAvg = averageCoreUsage(usageMap);
     lastCoreIds = coreIds;
@@ -1999,12 +1992,30 @@
         updateNodeSeries(dagMetricSets, lastSampleSeconds, lastSampleTs, dagScope);
         updateChannelSeries(dagMetricSets, lastSampleSeconds, lastSampleTs, dagScope);
       }
-      const dataGraph = buildGraph(dagMetricSets, lastSampleSeconds, ["pdata"], dagScope);
+      const graphScope = {
+        pipelineKeys:
+          dagScope.mode === "connected" && dagScope.pipelineKeys instanceof Set
+            ? dagScope.pipelineKeys
+            : new Set(selectedPipelineKey ? [selectedPipelineKey] : []),
+        coreId:
+          dagScope.mode === "connected" || !selectedCoreId || selectedCoreId === CORE_ALL
+            ? null
+            : selectedCoreId,
+        scopeByPipeline: dagScope.scopeByPipeline === true,
+      };
+      const dataGraph = buildGraph(
+        entityModel,
+        dagMetricSets,
+        lastSampleSeconds,
+        ["pdata"],
+        graphScope
+      );
       const controlGraph = buildGraph(
+        entityModel,
         dagMetricSets,
         lastSampleSeconds,
         ["control"],
-        dagScope
+        graphScope
       );
       lastDataGraph = dataGraph;
       lastControlGraph = controlGraph;
@@ -2015,6 +2026,7 @@
         );
       }
       const engineSummary = extractEngineSummary(metricSets, {
+        entityModel,
         skipAllZeroSnapshots: SKIP_ENGINE_ALL_ZERO_SNAPSHOTS,
       });
       updateEngineCards(engineSummary, lastSampleTs);
@@ -4197,14 +4209,34 @@
       onDisconnected: () => setConnected(false),
       onHideError: hideError,
       onShowError: showError,
-      onSampleAccepted: ({ ts, sampleSeconds, metricSets }) => {
-        lastSampleTs = ts;
-        lastSampleSeconds = sampleSeconds;
-        lastUpdateEl.textContent = ts.toLocaleTimeString();
-        lastMetricSets = metricSets;
-        updateInterPipelineTopologyState(metricSets);
-        updateFilterSelectors(metricSets);
-        applyFilteredView(metricSets, true);
+      onSampleAccepted: ({ ts, sampleSeconds, metricSets: rawMetricSets }) => {
+        const accept = () => {
+          // Join every metric set to its entity; all structure below is read
+          // from the entity model rather than inferred from attributes.
+          const metricSets = joinMetricSets(rawMetricSets, entityModel);
+          lastSampleTs = ts;
+          lastSampleSeconds = sampleSeconds;
+          lastUpdateEl.textContent = ts.toLocaleTimeString();
+          lastMetricSets = metricSets;
+          updateInterPipelineTopologyState(metricSets);
+          updateFilterSelectors(metricSets);
+          applyFilteredView(metricSets, true);
+        };
+        const now = Date.now();
+        if (
+          hasUnknownEntities(rawMetricSets, entityModel) ||
+          now - entitiesFetchedAtMs > ENTITY_REFRESH_MS
+        ) {
+          fetchEntities()
+            .then((records) => {
+              entityModel = buildEntityModel(records);
+              entitiesFetchedAtMs = now;
+            })
+            .catch((err) => showError(`Failed to load entities: ${err?.message || err}`))
+            .finally(accept);
+        } else {
+          accept();
+        }
       },
       scheduleNext: scheduleNextFetch,
     });

@@ -1,9 +1,9 @@
-// Graph model builder from telemetry snapshots.
-// Produces normalized nodes/channels/edges for layout and rendering stages.
-import {
-  getPipelineSelectionKeyFromAttrs,
-  normalizeAttributes,
-} from "./pipeline-utils.js";
+// Graph model builder.
+// Produces normalized nodes/channels/edges for layout and rendering stages from
+// the explicit entity model (`/api/v1/entities`); metrics are joined to the
+// graph by entity uid (see entity-model.js).
+import { instanceTopology, pipelineInstances, prefixedAttributes, entityContext } from "./entity-model.js";
+import { normalizeAttributes } from "./pipeline-utils.js";
 const DEFAULT_SCOPED_ID_SEPARATOR = "@@";
 
 export function buildScopedMetricId(
@@ -19,236 +19,199 @@ export function buildScopedMetricId(
   return `${pipelineKey}${scopedIdSeparator}${baseId}`;
 }
 
+// Scoped id of the node a metric set belongs to (from its entity context).
 export function resolveScopedNodeId(
-  attrs,
+  context,
   scopeByPipeline,
   scopedIdSeparator = DEFAULT_SCOPED_ID_SEPARATOR
 ) {
-  const nodeId = attrs["node.id"];
-  if (!nodeId) return "";
-  const pipelineKey = getPipelineSelectionKeyFromAttrs(attrs);
-  return buildScopedMetricId(nodeId, pipelineKey, scopeByPipeline, scopedIdSeparator);
+  if (!context || context.entityType !== "node") return "";
+  return buildScopedMetricId(
+    context.nodeId,
+    context.pipelineKey,
+    scopeByPipeline,
+    scopedIdSeparator
+  );
 }
 
+// Scoped id of the channel a metric set belongs to (from its entity context).
 export function resolveScopedChannelId(
-  attrs,
+  context,
   scopeByPipeline,
   scopedIdSeparator = DEFAULT_SCOPED_ID_SEPARATOR
 ) {
-  const channelId = attrs["channel.id"];
-  if (!channelId) return "";
-  const pipelineKey = getPipelineSelectionKeyFromAttrs(attrs);
-  return buildScopedMetricId(channelId, pipelineKey, scopeByPipeline, scopedIdSeparator);
+  if (!context || context.entityType !== "channel") return "";
+  return buildScopedMetricId(
+    context.channelId,
+    context.pipelineKey,
+    scopeByPipeline,
+    scopedIdSeparator
+  );
 }
 
-function mergeAttributes(target, source) {
-  for (const [key, value] of Object.entries(source)) {
-    if (value == null || value === "") continue;
-    if (!(key in target) || target[key] === "") {
-      target[key] = value;
+// Metrics of a channel metric set measured by one endpoint, identified by the
+// `node.id`/`port.id` data point attributes.
+function endpointMetrics(sets, nodeId, port) {
+  const metrics = [];
+  for (const set of sets) {
+    for (const metric of set.metrics || []) {
+      const attrs = normalizeAttributes(metric.attributes || {});
+      if (attrs["node.id"] && attrs["node.id"] !== nodeId) continue;
+      if (port && attrs["port.id"] && attrs["port.id"] !== port) continue;
+      metrics.push(metric);
     }
   }
+  return metrics;
 }
 
-function resolveChannelPort(attrs) {
-  const value = attrs?.["node.port"];
-  if (value != null && value !== "") return String(value);
-  return "default";
-}
-
-// Build DAG nodes/edges from metric snapshots with optional per-pipeline ID
-// scoping.
+// Build DAG nodes/edges for the pipeline instances in `scope`:
+// `{ pipelineKeys: Set, coreId: string|null, scopeByPipeline: bool }`.
 export function buildGraph(
+  model,
   metricSets,
   sampleSeconds,
   allowedKinds,
-  dagScope = null,
+  scope,
   scopedIdSeparator = DEFAULT_SCOPED_ID_SEPARATOR
 ) {
-  const channels = new Map();
-  const nodes = new Map();
-  const pipelineIds = new Set();
-  const channelNodes = new Set();
   const kindFilter = allowedKinds ? new Set(allowedKinds) : null;
-  const scopeByPipeline = dagScope?.scopeByPipeline === true;
+  const scopeByPipeline = scope?.scopeByPipeline === true;
+  const instances = model
+    ? pipelineInstances(model, scope?.pipelineKeys || new Set(), scope?.coreId ?? null)
+    : [];
+  const { nodes: nodeEntities, channels } = model
+    ? instanceTopology(model, instances)
+    : { nodes: [], channels: [] };
 
-  for (const set of metricSets) {
-    const attrs = normalizeAttributes(set.attributes || {});
-    const nodeId = attrs["node.id"];
-    const pipelineKey = getPipelineSelectionKeyFromAttrs(attrs);
-    const scopedNodeId = resolveScopedNodeId(attrs, scopeByPipeline, scopedIdSeparator);
-    const scopedChannelId = resolveScopedChannelId(attrs, scopeByPipeline, scopedIdSeparator);
-    const pipelineId = attrs["pipeline.id"];
-    if (pipelineId) pipelineIds.add(pipelineId);
-
-    if (set.name === "channel.sender" || set.name === "channel.receiver") {
-      if (kindFilter && !kindFilter.has(attrs["channel.kind"])) continue;
-      const channelId = attrs["channel.id"];
-      if (!channelId || !scopedChannelId) continue;
-      let channel = channels.get(scopedChannelId);
-      const resolvedPort = resolveChannelPort(attrs);
-      if (!channel) {
-        channel = {
-          id: scopedChannelId,
-          displayId: String(channelId),
-          kind: attrs["channel.kind"],
-          senders: [],
-          receivers: [],
-        };
-        channels.set(scopedChannelId, channel);
-      }
-      const role = set.name === "channel.sender" ? "sender" : "receiver";
-      const endpoints = role === "sender" ? channel.senders : channel.receivers;
-      const endpointNodeId = scopedNodeId || "unknown";
-      let endpoint = endpoints.find(
-        (candidate) =>
-          candidate.nodeId === endpointNodeId &&
-          candidate.port === resolvedPort &&
-          candidate.pipelineKey === (pipelineKey || "")
-      );
-      if (!endpoint) {
-        endpoint = {
-          nodeId: endpointNodeId,
-          displayNodeId: nodeId || scopedNodeId || "unknown",
-          pipelineKey: pipelineKey || "",
-          attrs,
-          metrics: [],
-          port: resolvedPort,
-        };
-        endpoints.push(endpoint);
-      }
-      endpoint.metrics.push(...(set.metrics || []));
-      if (endpoint.nodeId) channelNodes.add(endpoint.nodeId);
+  // Metric sets by owning node / channel (scoped ids).
+  const setsByNode = new Map();
+  const setsByChannel = new Map();
+  for (const set of metricSets || []) {
+    const nodeKey = resolveScopedNodeId(set.context, scopeByPipeline, scopedIdSeparator);
+    if (nodeKey) {
+      if (!setsByNode.has(nodeKey)) setsByNode.set(nodeKey, []);
+      setsByNode.get(nodeKey).push(set);
       continue;
     }
-
-    if (!nodeId || !scopedNodeId) continue;
-    let node = nodes.get(scopedNodeId);
-    if (!node) {
-      node = {
-        id: scopedNodeId,
-        displayId: String(nodeId),
-        attrs: {},
-        displayAttrs: {},
-        metricSets: [],
-        outPorts: [],
-      };
-      nodes.set(scopedNodeId, node);
+    const channelKey = resolveScopedChannelId(set.context, scopeByPipeline, scopedIdSeparator);
+    if (channelKey) {
+      if (!setsByChannel.has(channelKey)) setsByChannel.set(channelKey, []);
+      setsByChannel.get(channelKey).push(set);
     }
-    node.metricSets.push({
-      name: set.name,
+  }
+
+  // One graph node per (pipeline, node id); instances on several cores share it.
+  const nodes = new Map();
+  const nodeKeyOf = (entity) =>
+    resolveScopedNodeId(entityContext(model, entity.uid), scopeByPipeline, scopedIdSeparator);
+  for (const entity of nodeEntities) {
+    const key = nodeKeyOf(entity);
+    if (nodes.has(key)) continue;
+    const context = entityContext(model, entity.uid);
+    const attrs = prefixedAttributes(entity);
+    attrs["node.type"] = attrs["node.kind"] || "";
+    attrs["pipeline.id"] = context.pipelineId;
+    attrs["pipeline_group.id"] = context.groupId;
+    attrs["ui.pipeline.key"] = context.pipelineKey;
+    nodes.set(key, {
+      id: key,
+      displayId: context.nodeId,
+      entityUid: entity.uid,
       attrs,
-      metrics: set.metrics || [],
+      displayAttrs: {
+        "node.id": attrs["node.id"],
+        "node.type": attrs["node.type"],
+        "node.urn": attrs["node.urn"],
+      },
+      metricSets: (setsByNode.get(key) || []).map((set) => ({
+        name: set.name,
+        attrs: normalizeAttributes(set.attributes || {}),
+        metrics: set.metrics || [],
+      })),
+      outPorts: [],
     });
-    mergeAttributes(node.attrs, attrs);
-    mergeAttributes(node.displayAttrs, attrs);
-    if (pipelineKey) {
-      node.attrs["ui.pipeline.key"] = pipelineKey;
-    }
-  }
-
-  const ensureNode = (nodeId, displayId) => {
-    if (!nodes.has(nodeId)) {
-      nodes.set(nodeId, {
-        id: nodeId,
-        displayId: displayId || nodeId,
-        attrs: {},
-        displayAttrs: {},
-        metricSets: [],
-        outPorts: [],
-      });
-    }
-    return nodes.get(nodeId);
-  };
-
-  for (const channel of channels.values()) {
-    (channel.senders || []).forEach((sender) => {
-      if (!sender?.nodeId) return;
-      channelNodes.add(sender.nodeId);
-      const node = ensureNode(sender.nodeId, sender.displayNodeId);
-      mergeAttributes(node.attrs, sender.attrs);
-      if (sender.pipelineKey) {
-        node.attrs["ui.pipeline.key"] = sender.pipelineKey;
-      }
-    });
-    (channel.receivers || []).forEach((receiver) => {
-      if (!receiver?.nodeId) return;
-      channelNodes.add(receiver.nodeId);
-      const node = ensureNode(receiver.nodeId, receiver.displayNodeId);
-      mergeAttributes(node.attrs, receiver.attrs);
-      if (receiver.pipelineKey) {
-        node.attrs["ui.pipeline.key"] = receiver.pipelineKey;
-      }
-    });
-  }
-
-  nodes.forEach((node) => {
-    if (!node.displayAttrs) node.displayAttrs = {};
-    if (node.attrs["node.id"]) node.displayId = node.attrs["node.id"];
-    if (node.attrs["node.id"]) {
-      node.displayAttrs["node.id"] = node.displayAttrs["node.id"] || node.attrs["node.id"];
-    }
-    if (node.attrs["node.type"]) {
-      node.displayAttrs["node.type"] =
-        node.displayAttrs["node.type"] || node.attrs["node.type"];
-    }
-    if (node.attrs["node.urn"]) {
-      node.displayAttrs["node.urn"] = node.displayAttrs["node.urn"] || node.attrs["node.urn"];
-    }
-  });
-
-  for (const nodeId of nodes.keys()) {
-    if (!channelNodes.has(nodeId)) {
-      nodes.delete(nodeId);
-    }
   }
 
   const edges = [];
-  for (const channel of channels.values()) {
-    const senders = channel.senders || [];
-    const receivers = channel.receivers || [];
-    if (!senders.length || !receivers.length) continue;
-    senders.forEach((sender) => {
-      receivers.forEach((receiver) => {
-        if (!sender?.nodeId || !receiver?.nodeId) return;
-        if (
-          scopeByPipeline &&
-          sender.pipelineKey &&
-          receiver.pipelineKey &&
-          sender.pipelineKey !== receiver.pipelineKey
-        ) {
-          return;
-        }
-        const port = sender.port || "default";
-        const edgeId = `${channel.id}::${sender.nodeId}::${receiver.nodeId}::${port}`;
+  const edgeIds = new Set();
+  const channelIds = new Set();
+  for (const { channel, sources, targets } of channels) {
+    const kind = String(channel.attributes?.kind || "");
+    if (kindFilter && !kindFilter.has(kind)) continue;
+    const context = entityContext(model, channel.uid);
+    const channelKey = resolveScopedChannelId(context, scopeByPipeline, scopedIdSeparator);
+    channelIds.add(channelKey);
+    const channelSets = setsByChannel.get(channelKey) || [];
+    const senderSets = channelSets.filter((set) => set.name === "channel.sender");
+    const receiverSets = channelSets.filter((set) => set.name === "channel.receiver");
+    const channelAttrs = prefixedAttributes(channel);
+    // Control channels are fed by the runtime controller, not by a node port:
+    // draw them on their destination node.
+    const senders = sources.length
+      ? sources
+      : targets.map((target) => ({ node: target, port: "control" }));
+    for (const source of senders) {
+      for (const target of targets) {
+        if (source.node.type !== "node" || target.type !== "node") continue;
+        const sourceKey = nodeKeyOf(source.node);
+        const targetKey = nodeKeyOf(target);
+        const edgeId = `${channelKey}::${sourceKey}::${targetKey}::${source.port}`;
+        if (edgeIds.has(edgeId)) continue;
+        edgeIds.add(edgeId);
+        const sourceNodeId = String(source.node.attributes?.id ?? "");
+        const targetNodeId = String(target.attributes?.id ?? "");
+        const sender = {
+          nodeId: sourceKey,
+          displayNodeId: sourceNodeId,
+          pipelineKey: context.pipelineKey || "",
+          attrs: {
+            ...channelAttrs,
+            "node.id": sourceNodeId,
+            "node.type": String(source.node.attributes?.kind ?? ""),
+            "port.id": source.port,
+          },
+          metrics: endpointMetrics(senderSets, sourceNodeId, sources.length ? source.port : null),
+          port: source.port,
+        };
+        const receiver = {
+          nodeId: targetKey,
+          displayNodeId: targetNodeId,
+          pipelineKey: context.pipelineKey || "",
+          attrs: {
+            ...channelAttrs,
+            "node.id": targetNodeId,
+            "node.type": String(target.attributes?.kind ?? ""),
+            "port.id": "input",
+          },
+          metrics: endpointMetrics(receiverSets, targetNodeId, null),
+          port: "input",
+        };
         edges.push({
           id: edgeId,
-          channelId: channel.id,
-          channelDisplayId: channel.displayId || channel.id,
-          source: sender.nodeId,
-          target: receiver.nodeId,
-          sourceDisplayId: sender.displayNodeId || sender.nodeId,
-          targetDisplayId: receiver.displayNodeId || receiver.nodeId,
-          port,
+          channelId: channelKey,
+          channelDisplayId: context.channelId,
+          channelUid: channel.uid,
+          source: sourceKey,
+          target: targetKey,
+          sourceDisplayId: sourceNodeId,
+          targetDisplayId: targetNodeId,
+          port: source.port,
           data: {
-            id: channel.id,
-            displayId: channel.displayId || channel.id,
-            kind: channel.kind,
+            id: channelKey,
+            displayId: context.channelId,
+            kind,
+            attrs: channelAttrs,
             sender,
             receiver,
             multiSender: senders.length > 1,
-            multiReceiver: receivers.length > 1,
+            multiReceiver: targets.length > 1,
           },
         });
-      });
-    });
-  }
-
-  for (const edge of edges) {
-    const node = nodes.get(edge.source);
-    if (!node) continue;
-    if (!node.outPorts.includes(edge.port)) {
-      node.outPorts.push(edge.port);
+        const sourceNode = nodes.get(sourceKey);
+        if (sources.length && sourceNode && !sourceNode.outPorts.includes(source.port)) {
+          sourceNode.outPorts.push(source.port);
+        }
+      }
     }
   }
 
@@ -265,8 +228,8 @@ export function buildGraph(
     nodes: nodeList,
     edges,
     meta: {
-      pipelines: Array.from(pipelineIds.values()).sort(),
-      channelCount: channels.size,
+      pipelines: Array.from(scope?.pipelineKeys || []).sort(),
+      channelCount: channelIds.size,
       sampleSeconds,
     },
   };

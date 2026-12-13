@@ -20,37 +20,11 @@ export function normalizeAttributes(attrs) {
   return out;
 }
 
-// Accept known attribute aliases to handle backend naming variations.
-export function getPipelineGroupId(attrs) {
-  return (
-    attrs["pipeline.group.id"] ||
-    attrs["pipeline_group_id"] ||
-    attrs["otelcol.pipeline_group.id"] ||
-    ""
-  );
-}
-
-export function getPipelineId(attrs) {
-  return (
-    attrs["pipeline.id"] ||
-    attrs["pipeline_id"] ||
-    attrs["otelcol.pipeline.id"] ||
-    ""
-  );
-}
-
 // Use an encoded stable key so selectors can safely round-trip group/pipeline ids.
 export function makePipelineSelectionKey(groupId, pipelineId) {
   return `${encodeURIComponent(groupId || "")}${PIPELINE_KEY_SEPARATOR}${encodeURIComponent(
     pipelineId || ""
   )}`;
-}
-
-export function getPipelineSelectionKeyFromAttrs(attrs) {
-  const pipelineId = getPipelineId(attrs);
-  if (!pipelineId) return null;
-  const groupId = getPipelineGroupId(attrs);
-  return makePipelineSelectionKey(groupId, pipelineId);
 }
 
 // Human-readable hierarchy label for optgroups (group/subgroup -> group › subgroup).

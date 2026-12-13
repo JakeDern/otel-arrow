@@ -1,18 +1,14 @@
 // Engine-level metrics summarization for top cards.
 // Converts raw metric sets into stable aggregate values used by the UI.
-import {
-  getPipelineGroupId,
-  getPipelineId,
-  normalizeAttributes,
-} from "./pipeline-utils.js";
+import { entitiesOfType } from "./entity-model.js";
 
-// Aggregate engine-level signals and infer group/pipeline cardinality from attributes.
+// Aggregate engine-level signals; group, pipeline, and core counts come from
+// the entity model.
 export function extractEngineSummary(metricSets, options = {}) {
   const skipAllZeroSnapshots = options.skipAllZeroSnapshots ?? true;
   const engineSets = metricSets.filter((ms) => ms.name === "engine");
   const pipelineSets = metricSets.filter((ms) => ms.name === "pipeline");
-  const groupIds = new Set();
-  const pipelineIds = new Set();
+  const model = options.entityModel || null;
   const summary = {
     count: 0,
     cpuUtilSum: 0,
@@ -23,19 +19,12 @@ export function extractEngineSummary(metricSets, options = {}) {
     memoryCommitCount: 0,
     groupCount: 0,
     pipelineCount: 0,
-    coreCount: pipelineSets.length,
+    coreCount: model ? entitiesOfType(model, "pipeline_instance").length : pipelineSets.length,
     uptimeSeconds: null,
   };
 
-  metricSets.forEach((set) => {
-    const attrs = normalizeAttributes(set.attributes || {});
-    const groupId = getPipelineGroupId(attrs) || null;
-    const pipelineId = getPipelineId(attrs) || null;
-    if (groupId) groupIds.add(groupId);
-    if (pipelineId) pipelineIds.add(pipelineId);
-  });
-  summary.groupCount = groupIds.size;
-  summary.pipelineCount = pipelineIds.size;
+  summary.groupCount = model ? entitiesOfType(model, "pipeline_group").length : 0;
+  summary.pipelineCount = model ? entitiesOfType(model, "pipeline").length : 0;
 
   pipelineSets.forEach((set) => {
     (set.metrics || []).forEach((metric) => {

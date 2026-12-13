@@ -13,7 +13,7 @@ test('updateChannelSeries aggregates sender/receiver rates per channel', () => {
   const metricSets = [
     {
       name: 'channel.sender',
-      attributes: { 'channel.id': 'ch1' },
+      context: { entityType: 'channel', channelId: 'ch1' },
       metrics: [
         { name: 'messages', value: 20, attributes: { signal: 'logs', outcome: 'success' } },
         { name: 'messages', value: 2, attributes: { signal: 'logs', outcome: 'refused' } },
@@ -24,7 +24,7 @@ test('updateChannelSeries aggregates sender/receiver rates per channel', () => {
     },
     {
       name: 'channel.receiver',
-      attributes: { 'channel.id': 'ch1' },
+      context: { entityType: 'channel', channelId: 'ch1' },
       metrics: [
         { name: 'messages', value: 10, attributes: { signal: 'logs' } },
       ],
@@ -37,7 +37,7 @@ test('updateChannelSeries aggregates sender/receiver rates per channel', () => {
     ts: new Date(1_000),
     channelSeries,
     maxWindowMs: 60_000,
-    resolveScopedChannelId: (attrs) => attrs['channel.id'] || '',
+    resolveScopedChannelId: (context) => context?.channelId || '',
     normalizeAttributes: (attrs) => attrs,
   });
 

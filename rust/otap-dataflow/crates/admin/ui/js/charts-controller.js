@@ -74,15 +74,18 @@ export function updateNodeSeries({
       ) {
         return;
       }
-      const attrs = normalizeAttributes(set.attributes || {});
-      const nodeId = resolveScopedNodeId(attrs, scopeByPipeline);
+      const nodeId = resolveScopedNodeId(set.context, scopeByPipeline);
       if (!nodeId) return;
       const entry = nodeSeries.get(nodeId) || { metrics: new Map() };
+      // Sum the data points of each metric (e.g. per signal or per port).
+      const rates = new Map();
       (set.metrics || []).forEach((metric) => {
         if (!shouldShowNodeRate(metric)) return;
         if (!Number.isFinite(metric.value)) return;
-        const rate = metric.value / sampleSeconds;
         const metricKey = buildNodeMetricKey(set.name, metric.name);
+        rates.set(metricKey, (rates.get(metricKey) || 0) + metric.value / sampleSeconds);
+      });
+      rates.forEach((rate, metricKey) => {
         const series = entry.metrics.get(metricKey) || { points: [] };
         series.points.push({ ts: nowMs, value: rate });
         series.points = series.points.filter((point) => point.ts >= cutoff);
@@ -197,8 +200,7 @@ export function updateChannelSeries({
       if (set.name !== "channel.sender" && set.name !== "channel.receiver") {
         return;
       }
-      const attrs = normalizeAttributes(set.attributes || {});
-      const channelId = resolveScopedChannelId(attrs, scopeByPipeline);
+      const channelId = resolveScopedChannelId(set.context, scopeByPipeline);
       if (!channelId) return;
 
       const channelEntry = ensureChannel(channelId);
