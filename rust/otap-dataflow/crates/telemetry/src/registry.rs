@@ -191,16 +191,12 @@ impl TelemetryRegistryHandle {
         entity: &dyn Entity,
         custom: Option<BTreeMap<String, AttributeValue>>,
     ) -> EntityKey {
-        let key = self
-            .registry
+        // Entity definitions are listed by `/api/v1/entities`; unlike
+        // attribute-set entities they are not logged on registration.
+        self.registry
             .lock()
             .entities
-            .register_typed(entity, custom, None);
-        otel_debug!(
-            "registry.define_entity",
-            schema = entity.descriptor().entity_type
-        );
-        key
+            .register_typed(entity, custom, None)
     }
 
     /// Takes an additional reference on a registered entity. Returns false if

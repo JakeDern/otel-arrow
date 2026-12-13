@@ -704,10 +704,15 @@ mod tests {
             .expect("resource field should be present")
             .attributes;
 
-        assert_eq!(attributes.len(), 1);
-        assert_eq!(attributes[0].key, "service.name");
+        // The configured attribute plus the engine entity's `engine.uid`.
+        assert_eq!(attributes.len(), 2);
+        assert!(attributes.iter().any(|kv| kv.key == "engine.uid"));
+        let service_name = attributes
+            .iter()
+            .find(|kv| kv.key == "service.name")
+            .expect("service.name");
         assert_eq!(
-            attributes[0]
+            service_name
                 .value
                 .as_ref()
                 .and_then(|value| value.value.as_ref()),

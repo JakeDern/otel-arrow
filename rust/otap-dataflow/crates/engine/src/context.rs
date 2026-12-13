@@ -850,7 +850,33 @@ impl PipelineContext {
     /// instance is registered on demand and intentionally kept alive.
     #[must_use]
     pub fn pipeline_instance_entity(&self) -> EntityKey {
-        pipeline_entity_key().unwrap_or_else(|| self.register_pipeline_entity())
+        pipeline_entity_key().unwrap_or_else(|| self.register_detached_pipeline_entity())
+    }
+
+    /// Registers a pipeline instance that is not placed on a core, for nodes
+    /// built outside a pipeline thread (unit tests). Without placement there is
+    /// no `runs_on` relationship and therefore no `core.id` data point attribute.
+    fn register_detached_pipeline_entity(&self) -> EntityKey {
+        #[otel_arrow_dfe_telemetry_macros::entity(type = "pipeline_instance", lifetime = "ephemeral")]
+        struct DetachedPipelineInstance {
+            #[metadata]
+            deployment_generation: u64,
+            #[part_of]
+            pipeline: EntityKey,
+        }
+        let params = &self.pipeline_context_params;
+        let pipeline = self
+            .controller_context
+            .pipeline_entity(&params.pipeline_group_id, &params.pipeline_id);
+        self.controller_context
+            .telemetry_registry_handle
+            .register_typed_entity(
+                &DetachedPipelineInstance {
+                    deployment_generation: self.deployment_generation,
+                    pipeline,
+                },
+                None,
+            )
     }
 
     /// Returns the user-configured custom attributes of the node, if any.

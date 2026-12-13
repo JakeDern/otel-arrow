@@ -4194,49 +4194,56 @@ mod telemetry_tests {
         test_pipeline_ctx_with_interests(Interests::NODE_OUTPUT_METRICS).0
     }
 
-    fn registered_shared_metric_protocol(config: Config) -> (Vec<String>, bool) {
+    fn registered_shared_metric_protocol(config: Config) -> Vec<(String, Vec<String>)> {
         let (pipeline, registry) = test_pipeline_ctx_with_interests(Interests::NODE_OUTPUT_METRICS);
         let _receiver = SyslogCefReceiver::with_pipeline(pipeline, config);
-        let mut entities = Vec::new();
-        let mut protocol_is_measurement_attribute = false;
+        let mut sets = Vec::new();
         registry.visit_current_metrics_with_item_attrs(
             |descriptor, entity, item_attributes, _| {
                 if descriptor.name == "receiver.received"
                     || descriptor.name == "receiver.processing"
                 {
-                    entities.push(entity.attributes_to_string());
-                    protocol_is_measurement_attribute |=
-                        item_attributes.iter().any(|(key, _)| *key == "protocol");
+                    sets.push((
+                        entity.entity_type().unwrap_or_default().to_owned(),
+                        item_attributes
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect(),
+                    ));
                 }
             },
             true,
         );
-        (entities, protocol_is_measurement_attribute)
+        sets
     }
 
     /// Scenario: TCP and UDP Syslog receivers register shared receiver metrics.
-    /// Guarantees: every shared metric set carries the configured protocol as a fixed entity
-    /// attribute instead of adding protocol to per-message measurement attributes.
+    /// Guarantees: every shared metric set belongs to the node and carries the
+    /// configured protocol as a fixed data point attribute.
     #[test]
-    fn shared_metrics_register_configured_protocol_entity_attribute() {
-        let (tcp, tcp_protocol_is_measurement_attribute) = registered_shared_metric_protocol(
-            Config::new_tcp("127.0.0.1:0".parse().expect("valid TCP address")),
-        );
-        assert!(!tcp.is_empty());
-        assert!(tcp.iter().all(|entity| entity.contains("protocol=tcp")));
-        assert!(!tcp_protocol_is_measurement_attribute);
-
-        let (udp, udp_protocol_is_measurement_attribute) = registered_shared_metric_protocol(
-            Config::new_udp("127.0.0.1:0".parse().expect("valid UDP address")),
-        );
-        assert!(!udp.is_empty());
-        assert!(udp.iter().all(|entity| entity.contains("protocol=udp")));
-        assert!(!udp_protocol_is_measurement_attribute);
+    fn shared_metrics_register_configured_protocol_attribute() {
+        for (config, protocol) in [
+            (
+                Config::new_tcp("127.0.0.1:0".parse().expect("valid TCP address")),
+                "protocol=tcp",
+            ),
+            (
+                Config::new_udp("127.0.0.1:0".parse().expect("valid UDP address")),
+                "protocol=udp",
+            ),
+        ] {
+            let sets = registered_shared_metric_protocol(config);
+            assert!(!sets.is_empty());
+            for (entity_type, item_attributes) in &sets {
+                assert_eq!(entity_type, "node");
+                assert!(item_attributes.iter().any(|attr| attr == protocol));
+            }
+        }
     }
 
     /// Scenario: a Syslog receiver node has a custom telemetry identity attribute.
-    /// Guarantees: the Syslog-owned protocol entity composes custom node identity without
-    /// exposing protocol as a per-message measurement attribute.
+    /// Guarantees: the shared receiver metrics belong to the node, keep its
+    /// custom identity, and carry the protocol as a data point attribute.
     #[test]
     fn shared_metrics_protocol_entity_preserves_custom_node_identity() {
         use otel_arrow_dfe_config::node::NodeKind;
@@ -4266,24 +4273,24 @@ mod telemetry_tests {
         let _metrics = SyslogCefReceiverMetrics::register(&pipeline, "tcp");
         let mut entities = Vec::new();
         registry.visit_current_metrics_with_item_attrs(
-            |descriptor, entity, _, _| {
+            |descriptor, entity, item_attributes, _| {
                 if descriptor.name == "receiver.received"
                     || descriptor.name == "receiver.processing"
                 {
-                    entities.push((entity.schema_name(), entity.attributes_to_string()));
+                    entities.push((
+                        entity.entity_type(),
+                        entity.attributes_to_string(),
+                        item_attributes.iter().any(|(k, v)| *k == "protocol" && *v == "tcp"),
+                    ));
                 }
             },
             true,
         );
 
         assert!(!entities.is_empty());
-        assert!(
-            entities
-                .iter()
-                .all(|(schema, _)| *schema == "node.custom.protocol.attrs")
-        );
-        assert!(entities.iter().all(|(_, rendered)| {
-            rendered.contains("protocol=tcp")
+        assert!(entities.iter().all(|(entity_type, rendered, has_protocol)| {
+            *entity_type == Some("node")
+                && *has_protocol
                 && rendered.contains("node.id=syslog")
                 && rendered.contains("custom={custom.identity.foo=bar}")
         }));
