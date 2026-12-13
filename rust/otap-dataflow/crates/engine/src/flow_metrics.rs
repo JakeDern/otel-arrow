@@ -31,9 +31,8 @@ use otel_arrow_dfe_telemetry::instrument::{Counter, HistogramDetailed, Histogram
 use otel_arrow_dfe_telemetry::metrics::MetricSetHandler;
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
-use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
+use otel_arrow_dfe_telemetry_macros::metric_set;
 
-use crate::attributes::PipelineAttributeSet;
 use crate::context::PipelineContext;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::policy::{DistributionTier, FlowMetric, TelemetryPolicy};
@@ -259,45 +258,6 @@ pub struct FlowDroppedItemsMetrics {
     pub items: Counter<u64>,
 }
 
-/// Entity attributes that scope a flow metric set.
-#[attribute_set(scope, name = "flow.attrs")]
-#[derive(Debug, Clone, Default, Hash)]
-pub struct FlowAttributeSet {
-    /// User-given flow identifier.
-    #[attribute_key = "flow.id"]
-    pub flow_id: Cow<'static, str>,
-    /// Name of the processor node where the measurement begins.
-    #[attribute_key = "flow.node.start"]
-    pub start_node: Cow<'static, str>,
-    /// Name of the processor node where the measurement ends.
-    #[attribute_key = "flow.node.end"]
-    pub end_node: Cow<'static, str>,
-    /// Per-flow purpose differentiator (e.g. `filter`, `transform`). Always
-    /// emitted as the `flow.purpose` scope attribute; carries an empty value
-    /// when the flow declares no purpose. Lets OTel View selectors target
-    /// distinct flavors of processor work while all flows share the single
-    /// `flow` scope.
-    #[attribute_key = "flow.purpose"]
-    pub purpose: Cow<'static, str>,
-    /// Name of the decision node that recorded `dropped.items`. Always
-    /// emitted as the `flow.node.decision` scope attribute; carries an empty
-    /// value for the flow's input/output/duration entity (which is not
-    /// attributed to a specific decision node). Lets a single flow contain
-    /// multiple decision nodes without conflation.
-    ///
-    /// `dropped.items` aggregates correctly across this attribute: drops at
-    /// different decision nodes are disjoint (a dropped item never reaches a
-    /// later node), so the sum equals the flow's total removed =
-    /// `flow.input.items - flow.output.items`. There is deliberately no
-    /// per-node "kept" metric: a survivor count is non-additive across series
-    /// nodes (nested subsets double-count) and undefined under fan-out, and the
-    /// flow-wide kept count is simply `output.items`.
-    #[attribute_key = "flow.node.decision"]
-    pub decision: Cow<'static, str>,
-    /// Pipeline attributes.
-    #[compose]
-    pub pipeline_attrs: PipelineAttributeSet,
-}
 
 /// Index of a flow_metric within the pipeline's flow_metric table.
 pub type FlowMetricId = usize;
@@ -373,16 +333,32 @@ pub(crate) struct PipelineFlowMetricState {
     pub decision_candidates: HashMap<usize, DecisionCandidate>,
 }
 
+/// Registers a flow entity for tests that drive flow metric sets directly.
+#[cfg(test)]
+pub(crate) fn test_flow_entity(
+    ctx: &PipelineContext,
+) -> otel_arrow_dfe_telemetry::registry::EntityKey {
+    ctx.metrics_registry().register_typed_entity(
+        &crate::entities::Flow {
+            id: "test_flow".into(),
+            start_node: "start".into(),
+            end_node: "end".into(),
+            purpose: "".into(),
+            pipeline_instance: ctx.pipeline_instance_entity(),
+        },
+        None,
+    )
+}
+
 /// A node that may record `dropped.items` for a flow.
-///
-/// Carries the flow's base attribute set (with an empty `flow.node.decision`)
-/// so the runtime can register a per-node decision entity by filling in the
-/// deciding node's name.
 #[derive(Clone)]
 pub(crate) struct DecisionCandidate {
-    /// Flow attribute set with an empty `decision` field; the runtime fills in
-    /// the deciding node's name before registering the per-node entity.
-    pub attrs: FlowAttributeSet,
+    /// Identifier of the flow the node decides for.
+    pub flow_id: String,
+    /// The flow entity. The runtime registers the deciding node's
+    /// `flow.dropped` metric set on it with the node's `node.id` as a data
+    /// point attribute.
+    pub flow_entity: otel_arrow_dfe_telemetry::registry::EntityKey,
 }
 
 /// Start-side measurements for a node that begins a flow_metric range.
@@ -601,7 +577,6 @@ pub(crate) fn build_flow_metric_state(
     let mut start_nodes: HashMap<usize, usize> = HashMap::new();
     let mut decision_candidates: HashMap<usize, DecisionCandidate> = HashMap::new();
 
-    let pipeline_attrs = pipeline_context.pipeline_attribute_set();
     let adjacency = build_adjacency(pipeline_connections);
 
     // Collect resolved (start, end, name) triples for the graph-based
@@ -641,21 +616,19 @@ pub(crate) fn build_flow_metric_state(
             )));
         }
 
-        let attrs = FlowAttributeSet {
-            flow_id: Cow::Owned(flow_config.id.clone()),
-            start_node: Cow::Owned(flow_config.bounds.start_node.clone()),
-            end_node: Cow::Owned(flow_config.bounds.end_node.clone()),
-            purpose: flow_config
-                .purpose
-                .clone()
-                .map_or(Cow::Borrowed(""), Cow::Owned),
-            decision: Cow::Borrowed(""),
-            pipeline_attrs: pipeline_attrs.clone(),
-        };
-
-        let entity_key = pipeline_context
-            .metrics_registry()
-            .register_entity(attrs.clone());
+        let entity_key = pipeline_context.metrics_registry().register_typed_entity(
+            &crate::entities::Flow {
+                id: Cow::Owned(flow_config.id.clone()),
+                start_node: Cow::Owned(flow_config.bounds.start_node.clone()),
+                end_node: Cow::Owned(flow_config.bounds.end_node.clone()),
+                purpose: flow_config
+                    .purpose
+                    .clone()
+                    .map_or(Cow::Borrowed(""), Cow::Owned),
+                pipeline_instance: pipeline_context.pipeline_instance_entity(),
+            },
+            None,
+        );
         let input_message_metric = flow_config.has(FlowMetric::InputMessages).then(|| {
             FlowInputMessageMetrics::register(
                 &pipeline_context.metric_set_registrar_for_entity(entity_key),
@@ -726,13 +699,14 @@ pub(crate) fn build_flow_metric_state(
                                 .iter()
                                 .find(|&(_, &idx)| idx == node_idx)
                                 .map_or("<unknown>", |(name, _)| name.as_str()),
-                            existing.attrs.flow_id,
+                            existing.flow_id,
                         )));
                     }
                     let _ = decision_candidates.insert(
                         node_idx,
                         DecisionCandidate {
-                            attrs: attrs.clone(),
+                            flow_id: flow_config.id.clone(),
+                            flow_entity: entity_key,
                         },
                     );
                 }
@@ -992,9 +966,16 @@ mod tests {
 
     fn one_flow_metric_state(tier: DistributionTier) -> PipelineFlowMetricState {
         let (ctx, _) = test_pipeline_ctx();
-        let entity_key = ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let entity_key = ctx.metrics_registry().register_typed_entity(
+            &crate::entities::Flow {
+                id: "flow".into(),
+                start_node: "a".into(),
+                end_node: "b".into(),
+                purpose: "".into(),
+                pipeline_instance: ctx.pipeline_instance_entity(),
+            },
+            None,
+        );
         let registrar = ctx.metric_set_registrar_for_entity(entity_key);
         let input_items_metric = FlowInputItemsMetrics::register(&registrar);
         let duration_metric = match tier {
@@ -1443,7 +1424,7 @@ mod tests {
                 .decision_candidates
                 .get(&idx)
                 .expect("each range node should be a candidate");
-            assert!(candidate.attrs.decision.is_empty());
+            assert_eq!(candidate.flow_id, "decisions");
         }
         assert!(state.is_active());
     }
@@ -1851,41 +1832,40 @@ mod tests {
     }
 
     #[test]
-    fn flow_attribute_set_exposes_purpose_scope_attribute() {
-        // Descriptor must declare the `flow.purpose` key so View selectors can
-        // match on it as a scope attribute.
-        let descriptor = FlowAttributeSet::default().descriptor();
-        assert!(
-            descriptor.fields.iter().any(|f| f.key == "flow.purpose"),
-            "flow.purpose missing from FlowAttributeSet descriptor"
+    fn flow_entity_keeps_purpose_as_metadata() {
+        // `flow.purpose` is descriptive: it is tracked on the flow entity and
+        // listed by the entity API, but it is not a scope attribute.
+        let (ctx, _) = test_pipeline_ctx();
+        let registry = ctx.metrics_registry();
+        let key = registry.register_typed_entity(
+            &crate::entities::Flow {
+                id: "sampling".into(),
+                start_node: "log_sampler".into(),
+                end_node: "log_sampler".into(),
+                purpose: "filter".into(),
+                pipeline_instance: ctx.pipeline_instance_entity(),
+            },
+            None,
         );
-
-        // When set, the value is emitted under the `flow.purpose` key.
-        let attrs = FlowAttributeSet {
-            flow_id: "sampling".into(),
-            start_node: "log_sampler".into(),
-            end_node: "log_sampler".into(),
-            purpose: "filter".into(),
-            ..FlowAttributeSet::default()
-        };
-        let set: Vec<(&str, AttributeValue)> = attrs
-            .iter_attributes()
-            .map(|(key, value)| (key, value.into_owned()))
-            .collect();
-        assert!(
-            set.contains(&("flow.purpose", AttributeValue::String("filter".to_string()))),
-            "expected flow.purpose=filter in {set:?}"
-        );
-
-        // When unset, the key is still present but carries an empty value.
-        let unset = FlowAttributeSet::default();
-        let unset_set: Vec<(&str, AttributeValue)> = unset
-            .iter_attributes()
-            .map(|(key, value)| (key, value.into_owned()))
-            .collect();
-        assert!(
-            unset_set.contains(&("flow.purpose", AttributeValue::String(String::new()))),
-            "expected empty flow.purpose in {unset_set:?}"
-        );
+        let scope_keys = registry
+            .visit_entity(key, |a| {
+                a.iter_attributes()
+                    .map(|(k, _)| k.to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .expect("flow entity registered");
+        assert!(scope_keys.contains(&"flow.id".to_owned()));
+        assert!(!scope_keys.contains(&"flow.purpose".to_owned()));
+        let mut purpose = None;
+        registry.visit_entity_views(|view| {
+            if view.entity_type == "flow" {
+                purpose = view
+                    .attributes
+                    .iter()
+                    .find(|(k, _)| *k == "purpose")
+                    .map(|(_, v)| v.to_string_value());
+            }
+        });
+        assert_eq!(purpose.as_deref(), Some("filter"));
     }
 }

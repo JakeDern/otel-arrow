@@ -659,102 +659,7 @@ fn test_background_factory_capabilities_none() {
 
 // -- Extension telemetry wiring tests -----------------------------------------
 
-#[test]
-fn test_extension_attribute_set_carries_pipeline_scope() {
-    use crate::attributes::{
-        ExtensionAttributeSet, ExtensionScopeAttributeSet, PipelineAttributeSet,
-    };
-    use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
 
-    let attrs = ExtensionAttributeSet {
-        extension_id: "ext1".into(),
-        extension_variant: "local".into(),
-        extension_scope: ExtensionScopeAttributeSet::pipeline(PipelineAttributeSet {
-            pipeline_group_id: "grp".into(),
-            pipeline_id: "pipeline_a".into(),
-            ..PipelineAttributeSet::default()
-        }),
-    };
-    assert_eq!(attrs.schema_name(), "extension.attrs");
-    let attr_map: std::collections::HashMap<&'static str, String> = attrs
-        .iter_attributes()
-        .map(|(k, v)| (k, v.to_string_value()))
-        .collect();
-    assert!(attr_map.contains_key("extension.id"));
-    assert!(attr_map.contains_key("extension.variant"));
-    assert_eq!(
-        attr_map.get("scope.kind").map(String::as_str),
-        Some("pipeline"),
-        "extension.attrs must carry scope.kind; got: {attr_map:?}"
-    );
-    assert_eq!(
-        attr_map.get("pipeline.group.id").map(String::as_str),
-        Some("grp"),
-        "extension.attrs must carry the composed pipeline.group.id; got: {attr_map:?}"
-    );
-    assert_eq!(
-        attr_map.get("pipeline.id").map(String::as_str),
-        Some("pipeline_a"),
-        "extension.attrs must carry the composed pipeline.id; got: {attr_map:?}"
-    );
-    assert!(
-        !attr_map.contains_key("scope.id"),
-        "scope.id was replaced by typed composed pipeline attributes; got: {attr_map:?}"
-    );
-}
-
-/// Scenario: An extension control channel is represented by its scoped entity attributes.
-/// Guarantees: Typed mode and implementation values serialize while invariant fields stay absent.
-#[test]
-fn test_extension_channel_attribute_set_shape() {
-    use crate::attributes::{
-        ExtensionAttributeSet, ExtensionChannelAttributeSet, ExtensionScopeAttributeSet,
-        PipelineAttributeSet,
-    };
-    use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
-
-    let attrs = ExtensionChannelAttributeSet {
-        channel_id: "ext1:control".into(),
-        extension_attrs: ExtensionAttributeSet {
-            extension_id: "ext1".into(),
-            extension_variant: "shared".into(),
-            extension_scope: ExtensionScopeAttributeSet::pipeline(PipelineAttributeSet {
-                pipeline_group_id: "grp".into(),
-                pipeline_id: "pipeline_a".into(),
-                ..PipelineAttributeSet::default()
-            }),
-        },
-        channel_mode: ChannelMode::Local,
-        channel_impl: ChannelImplementation::Internal,
-    };
-    assert_eq!(attrs.schema_name(), "extension.channel.attrs");
-    let attr_map: std::collections::HashMap<&'static str, String> = attrs
-        .iter_attributes()
-        .map(|(key, value)| (key, value.to_string_value()))
-        .collect();
-    // Invariants (channel.kind, channel.type) and node-only fields (node.port)
-    // must not be present.
-    assert!(attr_map.contains_key("channel.id"));
-    assert!(attr_map.contains_key("extension.id"));
-    assert_eq!(
-        attr_map.get("channel.mode").map(String::as_str),
-        Some("local")
-    );
-    assert_eq!(
-        attr_map.get("channel.impl").map(String::as_str),
-        Some("internal")
-    );
-    assert!(!attr_map.contains_key("channel.kind"));
-    assert!(!attr_map.contains_key("channel.type"));
-    assert!(!attr_map.contains_key("node.port"));
-    assert!(attr_map.contains_key("scope.kind"));
-    assert!(attr_map.contains_key("pipeline.id"));
-    assert!(attr_map.contains_key("pipeline.group.id"));
-    assert!(
-        !attr_map.contains_key("scope.id"),
-        "scope.id was replaced by typed composed pipeline attributes; got: {attr_map:?}"
-    );
-}
 
 #[test]
 fn test_register_extension_entity_unregister_roundtrip() {
@@ -768,7 +673,7 @@ fn test_register_extension_entity_unregister_roundtrip() {
     let schema = registry
         .visit_entity(key, |attrs| attrs.schema_name())
         .expect("entity should exist");
-    assert_eq!(schema, "extension.attrs");
+    assert_eq!(schema, "pipeline_extension");
     assert!(registry.unregister_entity(key));
     assert_eq!(registry.entity_count(), before);
 }
@@ -778,9 +683,10 @@ fn test_register_extension_entity_unregister_roundtrip() {
 #[test]
 fn test_register_extension_channel_entity_carries_extension_scope() {
     let (ctx, registry) = crate::testing::test_extension_ctx();
+    let extension =
+        ctx.register_extension_entity("ext1".into(), crate::extension::wrapper::ExtensionVariant::Shared);
     let key = ctx.register_extension_channel_entity(
-        "ext1".into(),
-        crate::extension::wrapper::ExtensionVariant::Shared,
+        extension,
         "ext1:control".into(),
         ChannelMode::Shared,
         ChannelImplementation::Tokio,
@@ -788,7 +694,7 @@ fn test_register_extension_channel_entity_carries_extension_scope() {
     let schema = registry
         .visit_entity(key, |attrs| attrs.schema_name())
         .expect("entity should exist");
-    assert_eq!(schema, "extension.channel.attrs");
+    assert_eq!(schema, "channel");
     assert!(registry.unregister_entity(key));
 }
 
@@ -854,8 +760,8 @@ fn test_wire_telemetry_dual_active_registers_both_control_channels() {
 
     let _ = bundle.wire_telemetry("dwt".into(), &ctx, &mut cm, true);
 
-    // Dual active => 2 extension entities (local + shared) + 2 control-channel entities.
-    assert_eq!(registry.entity_count(), before + 4);
+    // Dual active => 1 extension entity shared by both variants + 2 control-channel entities.
+    assert_eq!(registry.entity_count(), before + 3);
 
     drop(bundle);
     assert_eq!(registry.entity_count(), before);
@@ -1275,20 +1181,20 @@ fn extension_channel_entity_isolated_across_pipelines() {
     let pipe_a = pipeline_ctx_in_controller(&controller, "grp", "pipeline_a", 0, 0);
     let pipe_b = pipeline_ctx_in_controller(&controller, "grp", "pipeline_b", 0, 1);
 
-    let chan_a = pipe_a
-        .extension_context()
+    let ext_ctx_a = pipe_a.extension_context();
+    let ext_a = ext_ctx_a.register_extension_entity("same_ext".into(), ExtensionVariant::Shared);
+    let chan_a = ext_ctx_a
         .register_extension_channel_entity(
-            "same_ext".into(),
-            ExtensionVariant::Shared,
+            ext_a,
             "same_ext:control".into(),
             ChannelMode::Shared,
             ChannelImplementation::Tokio,
         );
-    let chan_b = pipe_b
-        .extension_context()
+    let ext_ctx_b = pipe_b.extension_context();
+    let ext_b = ext_ctx_b.register_extension_entity("same_ext".into(), ExtensionVariant::Shared);
+    let chan_b = ext_ctx_b
         .register_extension_channel_entity(
-            "same_ext".into(),
-            ExtensionVariant::Shared,
+            ext_b,
             "same_ext:control".into(),
             ChannelMode::Shared,
             ChannelImplementation::Tokio,
@@ -1300,65 +1206,6 @@ fn extension_channel_entity_isolated_across_pipelines() {
     );
 }
 
-#[test]
-fn extension_attribute_set_carries_pipeline_scope_from_pipeline_context() {
-    use crate::extension::wrapper::ExtensionVariant;
-    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-
-    let registry = TelemetryRegistryHandle::new();
-    let controller = crate::context::ControllerContext::new(registry.clone());
-    let pipe = pipeline_ctx_in_controller(&controller, "grp", "pipeline_a", 7, 0);
-    let ext_ctx = pipe.extension_context();
-    let attrs = ext_ctx.extension_attribute_set("ext1".into(), ExtensionVariant::Local);
-
-    let key = registry.register_entity(attrs);
-
-    let attr_map = registry
-        .visit_entity(key, |a| {
-            a.iter_attributes()
-                .map(|(k, v)| (k.to_string(), v.to_string_value()))
-                .collect::<std::collections::HashMap<_, _>>()
-        })
-        .expect("entity should exist");
-
-    assert!(
-        attr_map.contains_key("scope.kind"),
-        "extension.attrs minted from a PipelineContext must carry scope.kind; got: {attr_map:?}"
-    );
-    assert_eq!(
-        attr_map.get("scope.kind").map(String::as_str),
-        Some("pipeline"),
-        "pipeline-hosted extensions must report scope.kind = \"pipeline\""
-    );
-    assert_eq!(
-        attr_map.get("pipeline.group.id").map(String::as_str),
-        Some("grp"),
-        "extension.attrs minted from a PipelineContext must carry the composed pipeline.group.id; got: {attr_map:?}"
-    );
-    assert_eq!(
-        attr_map.get("pipeline.id").map(String::as_str),
-        Some("pipeline_a"),
-        "extension.attrs minted from a PipelineContext must carry the composed pipeline.id; got: {attr_map:?}"
-    );
-    assert_eq!(
-        attr_map.get("core.id").map(String::as_str),
-        Some("7"),
-        "extension.attrs minted from a PipelineContext must carry the composed core.id; got: {attr_map:?}"
-    );
-    assert_eq!(
-        attr_map.get("deployment.generation").map(String::as_str),
-        Some("0"),
-        "extension.attrs minted from a PipelineContext must carry the composed deployment.generation; got: {attr_map:?}"
-    );
-    assert!(
-        !attr_map.contains_key("scope.id"),
-        "scope.id was replaced by typed composed pipeline attributes; got: {attr_map:?}"
-    );
-    assert_eq!(
-        attr_map.get("extension.id").map(String::as_str),
-        Some("ext1")
-    );
-}
 
 // An extension that panics inside its `CollectTelemetry` handler. Used to
 // verify the host treats it as a terminal `JoinPanic` without leaking into
@@ -1792,14 +1639,14 @@ fn wire_telemetry_dual_returns_distinct_keys_and_releases_all_entities_per_cycle
         let shared_key = keys.shared.unwrap_or_else(|| {
             panic!("cycle {cycle}: dual bundle must assign a shared entity key")
         });
-        assert_ne!(
+        assert_eq!(
             local_key, shared_key,
-            "cycle {cycle}: local and shared variants must own distinct entity keys"
+            "cycle {cycle}: local and shared variants share the extension entity"
         );
         assert_eq!(
             registry.entity_count(),
-            baseline + 4,
-            "cycle {cycle}: dual active bundle should register 2 extension + 2 channel entities"
+            baseline + 3,
+            "cycle {cycle}: dual active bundle should register 1 extension + 2 channel entities"
         );
 
         drop(bundle);

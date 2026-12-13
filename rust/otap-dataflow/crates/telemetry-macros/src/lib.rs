@@ -1842,7 +1842,7 @@ fn expand_entity(
                 quote!(#attr_value_path::String(#attr_enum_path::as_str(self.#ident).to_string())),
             ),
         };
-        let key = ident.to_string();
+        let key = syn::ext::IdentExt::unraw(&ident).to_string();
         fields_desc.push(quote! {
             #root::entity::EntityAttributeField {
                 key: #key,

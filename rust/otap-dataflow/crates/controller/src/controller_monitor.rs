@@ -46,7 +46,8 @@ use otel_arrow_dfe_state::store::ObservedStateHandle;
 use otel_arrow_dfe_telemetry::instrument::Gauge;
 use otel_arrow_dfe_telemetry::metrics::MetricSet;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
+use otel_arrow_dfe_engine::entities::ControllerExtension;
+use otel_arrow_dfe_telemetry_macros::metric_set;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
@@ -171,22 +172,6 @@ fn start_controller_monitor_extension(
     }))
 }
 
-#[attribute_set(scope, name = "controller.monitor.attrs")]
-#[derive(Debug, Clone)]
-struct ControllerMonitorAttributes {
-    /// Configured controller monitor extension instance identifier.
-    #[attribute_key = "extension.id"]
-    extension_id: String,
-}
-
-impl ControllerMonitorAttributes {
-    fn new(extension_id: &ExtensionId) -> Self {
-        Self {
-            extension_id: extension_id.as_ref().to_owned(),
-        }
-    }
-}
-
 #[metric_set(name = "controller.monitor")]
 #[derive(Debug, Default)]
 struct ControllerMonitorMetrics {
@@ -222,9 +207,17 @@ impl ControllerMonitor {
         telemetry_registry: TelemetryRegistryHandle,
         config: ControllerMonitorConfig,
     ) -> Self {
-        let metrics = telemetry_registry.register_metric_set::<ControllerMonitorMetrics>(
-            ControllerMonitorAttributes::new(&extension_id),
+        let entity = telemetry_registry.register_typed_entity(
+            &ControllerExtension {
+                id: extension_id.as_ref().to_owned().into(),
+                engine: telemetry_registry.engine_entity(),
+            },
+            None,
         );
+        let metrics =
+            telemetry_registry.register_metric_set_for_entity::<ControllerMonitorMetrics>(entity);
+        // The metric set keeps the entity alive for as long as it is registered.
+        let _ = telemetry_registry.unregister_entity(entity);
         Self {
             extension_id,
             observed_state,

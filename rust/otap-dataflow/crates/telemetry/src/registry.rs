@@ -203,6 +203,13 @@ impl TelemetryRegistryHandle {
         key
     }
 
+    /// Takes an additional reference on a registered entity. Returns false if
+    /// the entity no longer exists.
+    #[must_use]
+    pub fn retain_entity(&self, key: EntityKey) -> bool {
+        self.registry.lock().entities.retain(key)
+    }
+
     /// Adds a `connected_to` relationship from `source` to `target`.
     pub fn add_connected_to(&self, source: EntityKey, target: EntityKey) -> bool {
         self.registry

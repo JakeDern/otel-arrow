@@ -225,15 +225,19 @@ where
         control_sender,
         control_receiver,
         || {
-            let key = pipeline_ctx.register_node_channel_entity(
+            // A node's control channel is fed by the pipeline's runtime
+            // controller and delivers to the node itself.
+            let telemetry = current_node_telemetry_handle();
+            let destinations = telemetry.iter().map(|t| t.entity_key()).collect();
+            let key = pipeline_ctx.register_channel_entity(
                 control_channel_id(name),
-                "input".into(),
                 ChannelKind::Control,
                 M::CHANNEL_MODE,
                 ChannelType::Mpsc,
                 M::CHANNEL_IMPL,
+                destinations,
             );
-            if let Some(telemetry) = current_node_telemetry_handle() {
+            if let Some(telemetry) = telemetry {
                 telemetry.set_control_channel_key(key);
             }
             key
@@ -289,9 +293,9 @@ where
         control_receiver,
         || {
             let key = ext_ctx.register_extension_channel_entity(
-                extension_id.clone(),
-                variant,
-                control_channel_id(extension_id.as_ref()),
+                entity_handle.entity_key(),
+                format!("{}:{}", control_channel_id(extension_id.as_ref()), variant.as_str())
+                    .into(),
                 M::CHANNEL_MODE,
                 M::CHANNEL_IMPL,
             );

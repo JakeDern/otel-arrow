@@ -973,7 +973,7 @@ mod tests {
     };
     use crate::error::ProcessorErrorKind;
     use crate::flow_metrics::{
-        FlowAttributeSet, FlowDroppedItemsMetrics, FlowDurationNormalMetrics,
+        FlowDroppedItemsMetrics, FlowDurationNormalMetrics,
         FlowInputItemsMetrics, FlowOutputItemsMetrics,
     };
     use crate::local::message::{LocalReceiver, LocalSender};
@@ -1284,9 +1284,7 @@ mod tests {
     #[test]
     fn flow_opt_in_input_items_reports_only_start_metric() {
         let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let entity_key = crate::flow_metrics::test_flow_entity(&pipeline_ctx);
         let incoming_metric = FlowInputItemsMetrics::register(
             &pipeline_ctx.metric_set_registrar_for_entity(entity_key),
         );
@@ -1334,9 +1332,7 @@ mod tests {
     #[test]
     fn flow_opt_in_duration_and_output_items_reports_only_end_metrics() {
         let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let entity_key = crate::flow_metrics::test_flow_entity(&pipeline_ctx);
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
         let duration_metric = FlowDurationNormalMetrics::register(&registrar);
         let output_items_metric = FlowOutputItemsMetrics::register(&registrar);
@@ -1389,9 +1385,7 @@ mod tests {
     #[test]
     fn flow_decision_node_reports_dropped() {
         let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let entity_key = crate::flow_metrics::test_flow_entity(&pipeline_ctx);
         let dropped_metric = FlowDroppedItemsMetrics::register(
             &pipeline_ctx.metric_set_registrar_for_entity(entity_key),
         );
@@ -1441,15 +1435,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn flow_metric_auto_measures_process_without_timed() {
         let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let attrs = FlowAttributeSet {
-            flow_id: "auto_measure".into(),
-            start_node: "auto_measure_processor".into(),
-            end_node: "auto_measure_processor".into(),
-            purpose: "".into(),
-            decision: "".into(),
-            pipeline_attrs: pipeline_ctx.pipeline_attribute_set(),
-        };
-        let entity_key = pipeline_ctx.metrics_registry().register_entity(attrs);
+        let entity_key = crate::flow_metrics::test_flow_entity(&pipeline_ctx);
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
         let start_metric_set = FlowInputItemsMetrics::register(&registrar);
         let duration_metric_set = FlowDurationNormalMetrics::register(&registrar);
@@ -1955,9 +1941,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn local_processor_error_flushes_flow_and_local_metrics() {
         let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let entity_key = crate::flow_metrics::test_flow_entity(&pipeline_ctx);
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
         let input_metric = FlowInputItemsMetrics::register(&registrar);
         // A second registration for the processor-local snapshot emitted on
@@ -2025,9 +2009,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn shared_processor_error_flushes_flow_and_local_metrics() {
         let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let entity_key = crate::flow_metrics::test_flow_entity(&pipeline_ctx);
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
         let input_metric = FlowInputItemsMetrics::register(&registrar);
         let local_metric = FlowInputItemsMetrics::register(&registrar);
@@ -2118,9 +2100,7 @@ mod tests {
         }
 
         let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let entity_key = crate::flow_metrics::test_flow_entity(&pipeline_ctx);
         let input_metric = FlowInputItemsMetrics::register(
             &pipeline_ctx.metric_set_registrar_for_entity(entity_key),
         );

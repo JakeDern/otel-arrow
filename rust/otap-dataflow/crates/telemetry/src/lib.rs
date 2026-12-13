@@ -274,8 +274,17 @@ impl InternalTelemetrySystem {
             } else {
                 ObservedEventReporter::new(logging_send_policy.clone(), sender)
             };
+            // The engine entity is carried on the resource (RFC 0012).
+            let mut resource = config.resource.clone();
+            let _ = resource
+                .entry("engine.uid".to_owned())
+                .or_insert_with(|| {
+                    otel_arrow_dfe_config::pipeline::telemetry::AttributeValue::String(
+                        telemetry_registry.engine_uid().to_string(),
+                    )
+                });
             let resource_field_bytes =
-                self_tracing::encoder::encode_config_resource_field(&config.resource)?;
+                self_tracing::encoder::encode_config_resource_field(&resource)?;
             (
                 reporter,
                 InternalTelemetrySettings {

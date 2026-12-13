@@ -313,7 +313,9 @@ impl Drop for EntityTelemetryGuard {
 // Per-node channel-port wiring. Node-only add-on layered on top of EntityTelemetryHandle.
 #[derive(Default)]
 struct NodeChannelState {
+    /// The node's implicit `input` port entity.
     input_channel_key: Option<EntityKey>,
+    /// The node's output port entities, by port name.
     output_channel_keys: Vec<(PortName, EntityKey)>,
     control_channel_key: Option<EntityKey>,
 }
@@ -398,6 +400,16 @@ impl NodeTelemetryHandle {
 
     pub(crate) fn input_channel_key(&self) -> Option<EntityKey> {
         self.channels.borrow().input_channel_key
+    }
+
+    /// Returns the output port entity registered for `port`, if any.
+    pub(crate) fn output_port_key(&self, port: &PortName) -> Option<EntityKey> {
+        self.channels
+            .borrow()
+            .output_channel_keys
+            .iter()
+            .find(|(name, _)| name == port)
+            .map(|(_, key)| *key)
     }
 
     pub(crate) fn output_channel_keys(&self) -> Vec<(PortName, EntityKey)> {
@@ -567,6 +579,8 @@ mod tests {
         let _pipeline_entity_guard =
             set_pipeline_entity_key(pipeline_ctx.metrics_registry(), pipeline_entity_key);
         let _pipeline_metrics = PipelineMetricsMonitor::new(pipeline_ctx.clone());
+        // Engine, NUMA node, core, pipeline group, pipeline, pipeline instance.
+        let base_entities = registry.entity_count();
 
         let source_ctx = pipeline_ctx.with_node_context(
             "source".into(),
@@ -631,7 +645,8 @@ mod tests {
             .entity_handle()
             .register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(dest_entity_key);
 
-        assert_eq!(registry.entity_count(), 6);
+        // Two nodes and three channel entities.
+        assert_eq!(registry.entity_count(), base_entities + 5);
         assert_eq!(registry.metric_set_count(), 6);
 
         drop(dest_guard);
@@ -639,8 +654,10 @@ mod tests {
         drop(_pipeline_metrics);
         drop(_pipeline_entity_guard);
 
+        // Only the pipeline instance is removed with the pipeline; the logical
+        // pipeline, group, core, NUMA node, and engine outlive it.
         assert_eq!(registry.metric_set_count(), 0);
-        assert_eq!(registry.entity_count(), 0);
+        assert_eq!(registry.entity_count(), base_entities - 1);
     }
 
     /// Scenario: Multiple owners request cleanup through the same node telemetry handle.
@@ -666,8 +683,7 @@ mod tests {
         let handle = EntityTelemetryHandle::new(ext_ctx.metrics_registry(), entity_key);
 
         let extra_entity = ext_ctx.register_extension_channel_entity(
-            "idem".into(),
-            crate::extension::wrapper::ExtensionVariant::Local,
+            entity_key,
             "ctrl".into(),
             ChannelMode::Local,
             ChannelImplementation::Internal,

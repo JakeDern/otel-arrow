@@ -5,14 +5,13 @@
 
 use crate::Interests;
 use crate::attributes::{
-    ChannelImplementation, ChannelKind, ChannelMode, ChannelType, CustomAttributeSet,
-    EngineAttributeSet, EngineEntityAttributeSet, ExtensionAttributeSet,
-    ExtensionChannelAttributeSet, ExtensionScopeAttributeSet, NodeChannelAttributeSet,
-    NodeWithCustomChannelAttributeSet, NodeWithCustomTopicAttributeSet, NodeWithTopicAttributeSet,
-    PipelineAttributeSet, config_map_to_telemetry,
+    ChannelImplementation, ChannelKind, ChannelMode, ChannelType, config_map_to_telemetry,
 };
-pub use crate::attributes::{NodeAttributeSet, NodeWithCustomAttributeSet};
-use crate::entity_context::{current_node_telemetry_handle, node_entity_key};
+use crate::entities::{
+    Channel as ChannelEntity, Core, Node as NodeEntity, NumaNode, Pipeline, PipelineExtension,
+    PipelineGroup, PipelineInstance, Port,
+};
+use crate::entity_context::{current_node_telemetry_handle, node_entity_key, pipeline_entity_key};
 use crate::listener_group::ListenerGroupSnapshot;
 use crate::memory_limiter::MemoryPressureState;
 use crate::node::NodeId as EngineNodeId;
@@ -98,6 +97,22 @@ pub struct ControllerContext {
     container_id: Cow<'static, str>,
     memory_pressure_state: MemoryPressureState,
     state_directory: Option<crate::state_dir::StateDirectory>,
+    /// Handles of the long-lived entities shared by pipeline instances: cores,
+    /// NUMA nodes, pipeline groups, and logical pipelines.
+    entity_directory: Arc<std::sync::Mutex<EntityDirectory>>,
+}
+
+/// Handles of entities that outlive individual pipeline instances.
+///
+/// This is a store of handles the engine created itself, keyed by the
+/// configuration names it created them from; it is not an attribute-value
+/// lookup of entities.
+#[derive(Debug, Default)]
+struct EntityDirectory {
+    numa_nodes: HashMap<usize, EntityKey>,
+    cores: HashMap<usize, EntityKey>,
+    groups: HashMap<PipelineGroupId, EntityKey>,
+    pipelines: HashMap<(PipelineGroupId, PipelineId), EntityKey>,
 }
 
 /// Parameters required to create a pipeline context.
@@ -153,6 +168,9 @@ pub struct PipelineContext {
     compiled_context_bindings: Arc<CompiledContextBindings>,
     /// Selected immutable codec metadata for node construction, never mutable codec state.
     codec_registry: Option<Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>>,
+    /// Node entity registered on demand when metrics are registered outside the
+    /// engine's entity scoping (tests that build nodes directly).
+    fallback_node_entity: Arc<std::sync::OnceLock<EntityKey>>,
 }
 
 /// Registrar that binds generated metric-set registration to an existing entity.
@@ -162,6 +180,18 @@ pub struct PipelineContext {
 pub struct EntityMetricSetRegistrar<'a> {
     pipeline_context: &'a PipelineContext,
     entity_key: EntityKey,
+    /// Data point attributes added to every metric set registered through this
+    /// registrar (e.g. `topic`, or `port.id` for per-port node metrics).
+    extra: Vec<(String, String)>,
+}
+
+impl EntityMetricSetRegistrar<'_> {
+    /// Adds a data point attribute to every metric set registered through this registrar.
+    #[must_use]
+    pub fn with_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra.push((key.into(), value.into()));
+        self
+    }
 }
 
 impl ControllerContext {
@@ -189,6 +219,7 @@ impl ControllerContext {
             container_id: CONTAINER_ID.clone(),
             memory_pressure_state: MemoryPressureState::default(),
             state_directory: None,
+            entity_directory: Arc::default(),
         }
     }
 
@@ -211,6 +242,7 @@ impl ControllerContext {
             container_id: container_id.into(),
             memory_pressure_state: MemoryPressureState::default(),
             state_directory: None,
+            entity_directory: Arc::default(),
         }
     }
 
@@ -292,8 +324,94 @@ impl ControllerContext {
     /// [`EngineMetricsMonitor::new`](crate::engine_metrics::EngineMetricsMonitor::new).
     #[must_use]
     pub fn register_engine_entity(&self) -> EntityKey {
-        self.telemetry_registry_handle
-            .register_entity(EngineEntityAttributeSet)
+        let key = self.telemetry_registry_handle.engine_entity();
+        // The caller owns (and eventually releases) one reference; the registry
+        // keeps its own for the lifetime of the engine.
+        let retained = self.telemetry_registry_handle.retain_entity(key);
+        debug_assert!(retained, "engine entity must exist");
+        key
+    }
+
+    /// Returns the entity of a core, registering it (and its NUMA node) on
+    /// first use. Cores are ambient and live as long as the engine.
+    #[must_use]
+    pub fn core_entity(&self, core_id: usize, numa_node_id: usize) -> EntityKey {
+        let registry = &self.telemetry_registry_handle;
+        let mut directory = self.entity_directory.lock().expect("entity directory lock");
+        if let Some(key) = directory.cores.get(&core_id) {
+            return *key;
+        }
+        let numa_node = *directory.numa_nodes.entry(numa_node_id).or_insert_with(|| {
+            registry.register_typed_entity(
+                &NumaNode {
+                    id: numa_node_id as u64,
+                },
+                None,
+            )
+        });
+        let key = registry.register_typed_entity(
+            &Core {
+                id: core_id as u64,
+                numa_node,
+            },
+            None,
+        );
+        let _ = directory.cores.insert(core_id, key);
+        key
+    }
+
+    /// Returns the entity of a logical pipeline, registering it (and its
+    /// pipeline group) on first use. It survives rollouts and resizes of its
+    /// instances and is released with [`Self::release_pipeline_entity`].
+    #[must_use]
+    pub fn pipeline_entity(
+        &self,
+        pipeline_group_id: &PipelineGroupId,
+        pipeline_id: &PipelineId,
+    ) -> EntityKey {
+        let registry = &self.telemetry_registry_handle;
+        let mut directory = self.entity_directory.lock().expect("entity directory lock");
+        let pipeline_key = (pipeline_group_id.clone(), pipeline_id.clone());
+        if let Some(key) = directory.pipelines.get(&pipeline_key) {
+            return *key;
+        }
+        let pipeline_group = *directory
+            .groups
+            .entry(pipeline_group_id.clone())
+            .or_insert_with(|| {
+                registry.register_typed_entity(
+                    &PipelineGroup {
+                        id: pipeline_group_id.clone(),
+                        engine: registry.engine_entity(),
+                    },
+                    None,
+                )
+            });
+        let key = registry.register_typed_entity(
+            &Pipeline {
+                id: pipeline_id.clone(),
+                pipeline_group,
+            },
+            None,
+        );
+        let _ = directory.pipelines.insert(pipeline_key, key);
+        key
+    }
+
+    /// Releases the logical pipeline entity after the pipeline was removed from
+    /// configuration. Instances still running keep it alive until they stop.
+    pub fn release_pipeline_entity(
+        &self,
+        pipeline_group_id: &PipelineGroupId,
+        pipeline_id: &PipelineId,
+    ) {
+        let mut directory = self.entity_directory.lock().expect("entity directory lock");
+        if let Some(key) = directory
+            .pipelines
+            .remove(&(pipeline_group_id.clone(), pipeline_id.clone()))
+        {
+            let _ = self.telemetry_registry_handle.unregister_entity(key);
+        }
     }
 
     /// Returns auto-detected OpenTelemetry resource semantic-convention attributes.
@@ -376,6 +494,7 @@ impl PipelineContext {
             listener_group_snapshot: Arc::new(ListenerGroupSnapshot::empty()),
             compiled_context_bindings: Arc::new(CompiledContextBindings::empty()),
             codec_registry: None,
+            fallback_node_entity: Arc::default(),
         }
     }
 
@@ -608,27 +727,40 @@ impl PipelineContext {
 
     /// Returns a registrar for metric sets scoped to an existing entity.
     #[must_use]
-    pub const fn metric_set_registrar_for_entity(
+    pub fn metric_set_registrar_for_entity(
         &self,
         entity_key: EntityKey,
     ) -> EntityMetricSetRegistrar<'_> {
         EntityMetricSetRegistrar {
             pipeline_context: self,
             entity_key,
+            extra: Vec::new(),
         }
     }
 
-    /// Returns a registrar for metric sets scoped by an additional `topic` attribute.
+    /// Returns a registrar for metric sets of the current node that measure one
+    /// topic. The topic is a data point attribute, not an entity.
     #[must_use]
     pub fn metric_set_registrar_with_topic(
         &self,
         topic: Cow<'static, str>,
     ) -> EntityMetricSetRegistrar<'_> {
-        let entity_key = self.register_topic_entity(topic);
+        self.metric_set_registrar_for_entity(self.current_node_entity())
+            .with_attribute("topic", topic.into_owned())
+    }
+
+    /// Returns the entity of the node this context is scoped to.
+    #[must_use]
+    pub fn current_node_entity(&self) -> EntityKey {
         if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_entity(entity_key);
+            return telemetry.entity_key();
         }
-        self.metric_set_registrar_for_entity(entity_key)
+        if let Some(key) = node_entity_key() {
+            return key;
+        }
+        *self
+            .fallback_node_entity
+            .get_or_init(|| self.register_node_entity())
     }
 
     /// Registers an entity and tracks it for cleanup with the current node, if present.
@@ -662,7 +794,6 @@ impl PipelineContext {
         &self,
         for_entity: impl FnOnce(&TelemetryRegistryHandle, EntityKey) -> R,
         metric_set_key: impl FnOnce(&R) -> MetricSetKey,
-        with_scope: impl FnOnce(&Self, &TelemetryRegistryHandle) -> R,
     ) -> R {
         let handle = &self.controller_context.telemetry_registry_handle;
         if let Some(telemetry) = current_node_telemetry_handle() {
@@ -674,12 +805,16 @@ impl PipelineContext {
         } else {
             #[cfg(any(test, feature = "test-utils"))]
             {
-                with_scope(self, handle)
+                // Tests often build nodes directly, without the engine's entity
+                // scoping: register one node entity per context on demand.
+                let entity_key = *self
+                    .fallback_node_entity
+                    .get_or_init(|| self.register_node_entity());
+                for_entity(handle, entity_key)
             }
 
             #[cfg(not(any(test, feature = "test-utils")))]
             {
-                let _ = with_scope;
                 panic!(
                     "node entity key not set; ensure node entity is registered and instrumented"
                 );
@@ -687,38 +822,52 @@ impl PipelineContext {
         }
     }
 
-    fn register_topic_entity(&self, topic: Cow<'static, str>) -> EntityKey {
-        if self.node_telemetry_attrs.is_empty() {
-            self.controller_context
-                .telemetry_registry_handle
-                .register_entity(NodeWithTopicAttributeSet {
-                    node_attrs: self.node_attribute_set(),
-                    topic,
-                })
-        } else {
-            self.controller_context
-                .telemetry_registry_handle
-                .register_entity(NodeWithCustomTopicAttributeSet {
-                    node_custom_attrs: self.node_with_custom_attribute_set(),
-                    topic,
-                })
-        }
-    }
-
     /// Registers the pipeline entity for this context.
     #[must_use]
     pub fn register_pipeline_entity(&self) -> EntityKey {
+        let params = &self.pipeline_context_params;
+        let core = self
+            .controller_context
+            .core_entity(params.core_id, params.numa_node_id);
+        let pipeline = self
+            .controller_context
+            .pipeline_entity(&params.pipeline_group_id, &params.pipeline_id);
         self.controller_context
             .telemetry_registry_handle
-            .register_entity(self.pipeline_attribute_set())
+            .register_typed_entity(
+                &PipelineInstance {
+                    deployment_generation: self.deployment_generation,
+                    pipeline,
+                    core,
+                },
+                None,
+            )
     }
 
-    /// Returns an [`ExtensionContext`] scoped to this pipeline.
+    /// Returns the pipeline instance entity of the current pipeline thread.
+    ///
+    /// Outside the engine (tests that build nodes directly), a pipeline
+    /// instance is registered on demand and intentionally kept alive.
+    #[must_use]
+    pub fn pipeline_instance_entity(&self) -> EntityKey {
+        pipeline_entity_key().unwrap_or_else(|| self.register_pipeline_entity())
+    }
+
+    /// Returns the user-configured custom attributes of the node, if any.
+    fn node_custom_attributes(
+        &self,
+    ) -> Option<std::collections::BTreeMap<String, otel_arrow_dfe_telemetry::attributes::AttributeValue>>
+    {
+        (!self.node_telemetry_attrs.is_empty())
+            .then(|| config_map_to_telemetry(&self.node_telemetry_attrs))
+    }
+
+    /// Returns an [`ExtensionContext`] scoped to this pipeline instance.
     #[must_use]
     pub fn extension_context(&self) -> ExtensionContext {
         ExtensionContext::new(
             self.controller_context.clone(),
-            ExtensionScopeAttributeSet::pipeline(self.pipeline_attribute_set()),
+            self.pipeline_instance_entity(),
         )
     }
 
@@ -729,44 +878,53 @@ impl PipelineContext {
     /// keeping telemetry output clean for nodes without custom attributes.
     #[must_use]
     pub fn register_node_entity(&self) -> EntityKey {
-        if self.node_telemetry_attrs.is_empty() {
-            self.controller_context
-                .telemetry_registry_handle
-                .register_entity(self.node_attribute_set())
-        } else {
-            self.controller_context
-                .telemetry_registry_handle
-                .register_entity(self.node_with_custom_attribute_set())
-        }
+        let node_kind: Cow<'static, str> = self.node_kind.into();
+        self.controller_context
+            .telemetry_registry_handle
+            .register_typed_entity(
+                &NodeEntity {
+                    id: self.node_id.clone(),
+                    urn: self.node_urn.clone().into(),
+                    kind: node_kind,
+                    pipeline_instance: self.pipeline_instance_entity(),
+                },
+                self.node_custom_attributes(),
+            )
     }
 
-    fn engine_attribute_set(&self) -> EngineAttributeSet {
-        EngineAttributeSet {
-            core_id: self.pipeline_context_params.core_id,
-            numa_node_id: self.pipeline_context_params.numa_node_id,
-        }
-    }
-
-    /// Returns the pipeline attribute set for the current pipeline context.
+    /// Registers a port of a node: its implicit `input` port, or an output port.
     #[must_use]
-    pub fn pipeline_attribute_set(&self) -> PipelineAttributeSet {
-        PipelineAttributeSet {
-            engine_attrs: self.engine_attribute_set(),
-            pipeline_id: self.pipeline_context_params.pipeline_id.clone(),
-            pipeline_group_id: self.pipeline_context_params.pipeline_group_id.clone(),
-            deployment_generation: self.deployment_generation,
-        }
+    pub fn register_port_entity(&self, node: EntityKey, port: Cow<'static, str>) -> EntityKey {
+        self.controller_context
+            .telemetry_registry_handle
+            .register_typed_entity(&Port { id: port, node }, None)
     }
 
-    /// Returns the node attribute set for the current node context.
+    /// Registers a channel entity, part of the current pipeline instance.
     #[must_use]
-    pub fn node_attribute_set(&self) -> NodeAttributeSet {
-        NodeAttributeSet {
-            pipeline_attrs: self.pipeline_attribute_set(),
-            node_id: self.node_id.clone(),
-            node_urn: self.node_urn.clone().into(),
-            node_type: self.node_kind.into(),
-        }
+    pub fn register_channel_entity(
+        &self,
+        channel_id: Cow<'static, str>,
+        kind: ChannelKind,
+        mode: ChannelMode,
+        r#type: ChannelType,
+        r#impl: ChannelImplementation,
+        destinations: Vec<EntityKey>,
+    ) -> EntityKey {
+        self.controller_context
+            .telemetry_registry_handle
+            .register_typed_entity(
+                &ChannelEntity {
+                    id: channel_id,
+                    kind,
+                    mode,
+                    r#type,
+                    r#impl,
+                    pipeline_instance: self.pipeline_instance_entity(),
+                    destinations,
+                },
+                None,
+            )
     }
 
     /// Returns whether the node has custom telemetry identity attributes.
@@ -775,72 +933,30 @@ impl PipelineContext {
         !self.node_telemetry_attrs.is_empty()
     }
 
-    /// Returns the node attribute set extended with custom telemetry attributes.
+    /// Registers a channel entity for one end of a channel.
     ///
-    /// Only used when the node has non-empty `entity.extend.identity_attributes` configured.
-    #[must_use]
-    pub fn node_with_custom_attribute_set(&self) -> NodeWithCustomAttributeSet {
-        NodeWithCustomAttributeSet {
-            node_attrs: self.node_attribute_set(),
-            custom_attrs: CustomAttributeSet::new(config_map_to_telemetry(
-                &self.node_telemetry_attrs,
-            )),
-        }
-    }
-
-    /// Returns a channel attribute set tied to this node context.
-    #[must_use]
-    pub fn node_channel_attribute_set(
-        &self,
-        channel_id: Cow<'static, str>,
-        node_port: Cow<'static, str>,
-        channel_kind: ChannelKind,
-        channel_mode: ChannelMode,
-        channel_type: ChannelType,
-        channel_impl: ChannelImplementation,
-    ) -> NodeChannelAttributeSet {
-        NodeChannelAttributeSet {
-            node_attrs: self.node_attribute_set(),
-            node_port,
-            channel_id,
-            channel_kind,
-            channel_mode,
-            channel_type,
-            channel_impl,
-        }
-    }
-
-    /// Registers a node-scoped channel entity for the given channel attributes.
+    /// Test helper kept from the per-endpoint channel model: it registers a
+    /// distinct channel entity, connected to nothing, for every call. The engine
+    /// registers one channel entity per resolved channel instead.
+    #[doc(hidden)]
     #[must_use]
     pub fn register_node_channel_entity(
         &self,
         channel_id: Cow<'static, str>,
-        node_port: Cow<'static, str>,
+        _node_port: Cow<'static, str>,
         channel_kind: ChannelKind,
         channel_mode: ChannelMode,
         channel_type: ChannelType,
         channel_impl: ChannelImplementation,
     ) -> EntityKey {
-        let attrs = self.node_channel_attribute_set(
+        self.register_channel_entity(
             channel_id,
-            node_port,
             channel_kind,
             channel_mode,
             channel_type,
             channel_impl,
-        );
-        let registry = &self.controller_context.telemetry_registry_handle;
-
-        if self.node_telemetry_attrs.is_empty() {
-            registry.register_entity(attrs)
-        } else {
-            registry.register_entity(NodeWithCustomChannelAttributeSet {
-                channel_attrs: attrs,
-                custom_attrs: CustomAttributeSet::new(config_map_to_telemetry(
-                    &self.node_telemetry_attrs,
-                )),
-            })
-        }
+            Vec::new(),
+        )
     }
 
     /// Returns a metrics registry handle.
@@ -899,6 +1015,7 @@ impl PipelineContext {
             listener_group_snapshot: Arc::clone(&self.listener_group_snapshot),
             compiled_context_bindings: self.compiled_context_bindings.clone(),
             codec_registry: self.codec_registry.clone(),
+            fallback_node_entity: Arc::default(),
         }
     }
 }
@@ -907,8 +1024,13 @@ impl MetricSetRegistrar for EntityMetricSetRegistrar<'_> {
     fn register_metric_set<M: MetricSetHandler + Default + Debug + Send + Sync>(
         &self,
     ) -> MetricSet<M> {
-        self.pipeline_context
-            .register_metric_set_for_entity(self.entity_key)
+        let metrics = self
+            .pipeline_context
+            .controller_context
+            .telemetry_registry_handle
+            .register_metric_set_for_entity_with_extra::<M>(self.entity_key, &self.extra);
+        track_on_current_node(metrics.metric_set_key());
+        metrics
     }
 
     fn register_registration_metric_set<M: RegistrationMetricSetHandler + Debug + Send + Sync>(
@@ -919,21 +1041,28 @@ impl MetricSetRegistrar for EntityMetricSetRegistrar<'_> {
             .pipeline_context
             .controller_context
             .telemetry_registry_handle
-            .register_metric_set_with_registration_attributes_for_entity::<M>(
+            .register_metric_set_with_registration_attributes_for_entity_with_extra::<M>(
                 self.entity_key,
+                &self.extra,
                 registration_attrs,
             );
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_metric_set(metrics.metric_set_key());
-        }
+        track_on_current_node(metrics.metric_set_key());
         metrics
     }
 
     fn register_measurement_metric_set<M: MeasurementMetricSetHandler + Debug + Send + Sync>(
         &self,
     ) -> MeasurementMetricSet<M> {
-        self.pipeline_context
-            .register_measurement_metric_set_for_entity(self.entity_key)
+        let metrics = self
+            .pipeline_context
+            .controller_context
+            .telemetry_registry_handle
+            .register_metric_set_with_measurement_attributes_for_entity_with_extra::<M>(
+                self.entity_key,
+                &self.extra,
+            );
+        track_on_current_node(metrics.metric_set_key());
+        metrics
     }
 
     fn register_registration_and_measurement_metric_set<
@@ -946,14 +1075,19 @@ impl MetricSetRegistrar for EntityMetricSetRegistrar<'_> {
             .pipeline_context
             .controller_context
             .telemetry_registry_handle
-            .register_metric_set_with_registration_and_measurement_attributes_for_entity::<M>(
+            .register_metric_set_with_registration_and_measurement_attributes_for_entity_with_extra::<M>(
                 self.entity_key,
+                &self.extra,
                 registration_attrs,
             );
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_metric_set(metrics.metric_set_key());
-        }
+        track_on_current_node(metrics.metric_set_key());
         metrics
+    }
+}
+
+fn track_on_current_node(metrics_key: MetricSetKey) {
+    if let Some(telemetry) = current_node_telemetry_handle() {
+        telemetry.track_metric_set(metrics_key);
     }
 }
 
@@ -964,13 +1098,6 @@ impl MetricSetRegistrar for PipelineContext {
         self.register_scoped_metrics(
             |handle, entity_key| handle.register_metric_set_for_entity::<M>(entity_key),
             MetricSet::metric_set_key,
-            |ctx, handle| {
-                if ctx.node_telemetry_attrs.is_empty() {
-                    handle.register_metric_set::<M>(ctx.node_attribute_set())
-                } else {
-                    handle.register_metric_set::<M>(ctx.node_with_custom_attribute_set())
-                }
-            },
         )
     }
 
@@ -986,19 +1113,6 @@ impl MetricSetRegistrar for PipelineContext {
                 )
             },
             MetricSet::metric_set_key,
-            |ctx, handle| {
-                if ctx.node_telemetry_attrs.is_empty() {
-                    handle.register_metric_set_with_registration_attributes::<M>(
-                        ctx.node_attribute_set(),
-                        registration_attrs,
-                    )
-                } else {
-                    handle.register_metric_set_with_registration_attributes::<M>(
-                        ctx.node_with_custom_attribute_set(),
-                        registration_attrs,
-                    )
-                }
-            },
         )
     }
 
@@ -1010,17 +1124,6 @@ impl MetricSetRegistrar for PipelineContext {
                 handle.register_metric_set_with_measurement_attributes_for_entity::<M>(entity_key)
             },
             MeasurementMetricSet::metric_set_key,
-            |ctx, handle| {
-                if ctx.node_telemetry_attrs.is_empty() {
-                    handle.register_metric_set_with_measurement_attributes::<M>(
-                        ctx.node_attribute_set(),
-                    )
-                } else {
-                    handle.register_metric_set_with_measurement_attributes::<M>(
-                        ctx.node_with_custom_attribute_set(),
-                    )
-                }
-            },
         )
     }
 
@@ -1039,19 +1142,6 @@ impl MetricSetRegistrar for PipelineContext {
                 )
             },
             MeasurementMetricSet::metric_set_key,
-            |ctx, handle| {
-                if ctx.node_telemetry_attrs.is_empty() {
-                    handle.register_metric_set_with_registration_and_measurement_attributes::<M>(
-                        ctx.node_attribute_set(),
-                        registration_attrs,
-                    )
-                } else {
-                    handle.register_metric_set_with_registration_and_measurement_attributes::<M>(
-                        ctx.node_with_custom_attribute_set(),
-                        registration_attrs,
-                    )
-                }
-            },
         )
     }
 }
@@ -1060,27 +1150,21 @@ impl MetricSetRegistrar for PipelineContext {
 #[derive(Clone, Debug)]
 pub struct ExtensionContext {
     controller_context: ControllerContext,
-    extension_scope: ExtensionScopeAttributeSet,
+    /// Pipeline instance hosting the extensions.
+    host: EntityKey,
+    /// One entity per extension, shared by its local and shared variants and by
+    /// factories that register the entity before wiring.
+    extensions: Arc<std::sync::Mutex<HashMap<Cow<'static, str>, EntityKey>>>,
 }
 
 impl ExtensionContext {
-    /// Creates an `ExtensionContext` for the supplied host scope.
-    ///
-    /// # Panics (debug builds)
-    ///
-    /// Panics if `extension_scope.kind` is empty.
+    /// Creates an `ExtensionContext` for extensions hosted by `host`.
     #[must_use]
-    pub fn new(
-        controller_context: ControllerContext,
-        extension_scope: ExtensionScopeAttributeSet,
-    ) -> Self {
-        debug_assert!(
-            !extension_scope.kind.is_empty(),
-            "ExtensionContext requires a non-empty scope kind"
-        );
+    pub fn new(controller_context: ControllerContext, host: EntityKey) -> Self {
         Self {
             controller_context,
-            extension_scope,
+            host,
+            extensions: Arc::default(),
         }
     }
 
@@ -1090,70 +1174,63 @@ impl ExtensionContext {
         self.controller_context.telemetry_registry_handle.clone()
     }
 
-    /// Returns the attribute set for an extension hosted at this scope.
+    /// Returns the pipeline instance hosting the extensions.
     #[must_use]
-    pub fn extension_attribute_set(
-        &self,
-        extension_id: Cow<'static, str>,
-        variant: crate::extension::wrapper::ExtensionVariant,
-    ) -> ExtensionAttributeSet {
-        ExtensionAttributeSet {
-            extension_id,
-            extension_variant: Cow::Borrowed(variant.as_str()),
-            extension_scope: self.extension_scope.clone(),
-        }
+    pub const fn host_entity(&self) -> EntityKey {
+        self.host
     }
 
-    /// Registers an extension entity at this scope.
+    /// Registers (or takes another reference on) the entity of an extension.
+    ///
+    /// Each call returns one owned reference. The local and shared variants of
+    /// an extension share one entity; the variant is not part of its identity.
     #[must_use]
     pub fn register_extension_entity(
         &self,
         extension_id: Cow<'static, str>,
-        variant: crate::extension::wrapper::ExtensionVariant,
+        _variant: crate::extension::wrapper::ExtensionVariant,
     ) -> EntityKey {
-        self.controller_context
-            .telemetry_registry_handle
-            .register_entity(self.extension_attribute_set(extension_id, variant))
-    }
-
-    /// Returns a channel attribute set tied to the given extension.
-    #[must_use]
-    pub fn extension_channel_attribute_set(
-        &self,
-        extension_id: Cow<'static, str>,
-        variant: crate::extension::wrapper::ExtensionVariant,
-        channel_id: Cow<'static, str>,
-        channel_mode: ChannelMode,
-        channel_impl: ChannelImplementation,
-    ) -> ExtensionChannelAttributeSet {
-        ExtensionChannelAttributeSet {
-            extension_attrs: self.extension_attribute_set(extension_id, variant),
-            channel_id,
-            channel_mode,
-            channel_impl,
+        let registry = &self.controller_context.telemetry_registry_handle;
+        let mut extensions = self.extensions.lock().expect("extension entities lock");
+        if let Some(key) = extensions.get(&extension_id)
+            && registry.retain_entity(*key)
+        {
+            return *key;
         }
+        let key = registry.register_typed_entity(
+            &PipelineExtension {
+                id: extension_id.clone(),
+                pipeline_instance: self.host,
+            },
+            None,
+        );
+        let _ = extensions.insert(extension_id, key);
+        key
     }
 
-    /// Registers an extension-scoped channel entity for the given attributes.
+    /// Registers the control channel entity of an extension.
     #[must_use]
     pub fn register_extension_channel_entity(
         &self,
-        extension_id: Cow<'static, str>,
-        variant: crate::extension::wrapper::ExtensionVariant,
+        extension: EntityKey,
         channel_id: Cow<'static, str>,
         channel_mode: ChannelMode,
         channel_impl: ChannelImplementation,
     ) -> EntityKey {
-        let attrs = self.extension_channel_attribute_set(
-            extension_id,
-            variant,
-            channel_id,
-            channel_mode,
-            channel_impl,
-        );
         self.controller_context
             .telemetry_registry_handle
-            .register_entity(attrs)
+            .register_typed_entity(
+                &ChannelEntity {
+                    id: channel_id,
+                    kind: ChannelKind::Control,
+                    mode: channel_mode,
+                    r#type: ChannelType::Mpsc,
+                    r#impl: channel_impl,
+                    pipeline_instance: self.host,
+                    destinations: vec![extension],
+                },
+                None,
+            )
     }
 
     /// Registers a metric set for the given entity key.
@@ -1255,10 +1332,32 @@ mod tests {
                 2,
             );
 
-        let attrs = ctx.pipeline_attribute_set();
-
-        assert_eq!(attrs.engine_attrs.core_id, 4);
-        assert_eq!(attrs.engine_attrs.numa_node_id, 2);
+        let instance = ctx.register_pipeline_entity();
+        let registry = ctx.metrics_registry();
+        let mut core_uid = None;
+        let mut numa_uid = None;
+        let mut runs_on = None;
+        registry.visit_entity_views(|view| match view.entity_type {
+            "core" => {
+                assert_eq!(view.attributes[0].1.to_string_value(), "4");
+                core_uid = Some(view.uid);
+            }
+            "numa_node" => {
+                assert_eq!(view.attributes[0].1.to_string_value(), "2");
+                numa_uid = Some(view.uid);
+            }
+            "pipeline_instance" => {
+                runs_on = view
+                    .relationships
+                    .iter()
+                    .find(|(kind, _)| kind.as_str() == "runs_on")
+                    .map(|(_, uid)| *uid);
+            }
+            _ => {}
+        });
+        assert!(numa_uid.is_some());
+        assert_eq!(runs_on, core_uid);
+        assert_eq!(registry.entity_type(instance), Some("pipeline_instance"));
     }
 
     /// Scenario: a pipeline context with a listener plan is converted to a node context.
@@ -1360,23 +1459,11 @@ mod tests {
         )
     }
 
-    fn register_channel(ctx: &PipelineContext) -> EntityKey {
-        ctx.register_node_channel_entity(
-            Cow::Borrowed("channel-1"),
-            Cow::Borrowed("out"),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        )
-    }
-
-    /// Scenario: a node configured with `entity.extend.identity_attributes` registers a
-    /// channel endpoint entity.
-    /// Guarantees: the channel entity carries the configured custom attributes in addition to
-    /// the base channel attributes, so channel metrics keep the node's configured identity.
+    /// Scenario: a node configured with `entity.extend.identity_attributes` registers its entity.
+    /// Guarantees: the node scope carries the part_of chain and the configured
+    /// custom attributes as one `custom` map.
     #[test]
-    fn register_node_channel_entity_includes_custom_attributes() {
+    fn node_entity_includes_custom_attributes() {
         let registry = TelemetryRegistryHandle::new();
         let mut custom = HashMap::new();
         let _ = custom.insert(
@@ -1384,145 +1471,55 @@ mod tests {
             TelemetryAttribute::new(AttributeValue::String("bar".to_string())),
         );
         let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), custom);
-        let key = register_channel(&ctx);
+        let key = ctx.register_node_entity();
 
         let (schema, rendered) = registry
             .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("channel entity registered");
+            .expect("node entity registered");
 
-        assert_eq!(schema, "node.channel.custom.attrs");
+        assert_eq!(schema, "node");
         assert!(
             rendered.contains("custom={custom.identity.foo=bar}"),
-            "custom identity attributes missing from channel entity: {rendered}"
+            "custom identity attributes missing from node entity: {rendered}"
         );
         assert!(
-            rendered.contains("channel.id=channel-1") && rendered.contains("node.id=test-node"),
-            "base channel attributes must be preserved: {rendered}"
+            rendered.contains("node.id=test-node")
+                && rendered.contains("pipeline.id=pipe1")
+                && rendered.contains("pipeline_group.id=group1"),
+            "the part_of chain must be on the node scope: {rendered}"
         );
     }
 
-    /// Scenario: a node with no `entity.extend.identity_attributes` registers a channel
-    /// endpoint entity.
-    /// Guarantees: the entity stays on the plain channel schema and emits no empty
-    /// `custom={}` attribute, keeping telemetry output clean for unconfigured nodes.
+    /// Scenario: a node with no `entity.extend.identity_attributes` registers its entity.
+    /// Guarantees: no empty `custom={}` attribute is emitted.
     #[test]
-    fn register_node_channel_entity_omits_empty_custom_attributes() {
+    fn node_entity_omits_empty_custom_attributes() {
         let registry = TelemetryRegistryHandle::new();
         let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
-        let key = register_channel(&ctx);
+        let key = ctx.register_node_entity();
 
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("channel entity registered");
-
-        assert_eq!(schema, "node.channel.attrs");
+        let rendered = registry
+            .visit_entity(key, |a| a.attributes_to_string())
+            .expect("node entity registered");
         assert!(
             !rendered.contains("custom="),
             "nodes without custom attributes must not emit a custom attribute: {rendered}"
         );
     }
 
-    fn register_test_topic(ctx: &PipelineContext) -> EntityKey {
-        ctx.register_topic_entity(Cow::Borrowed("test-topic"))
-    }
-
-    /// Scenario: a node configured with `entity.extend.identity_attributes` registers a topic entity.
-    /// Guarantees: the topic entity carries the configured custom attributes along with the topic name.
+    /// Scenario: a node registers a metric set through a topic registrar.
+    /// Guarantees: the metric set belongs to the node entity; the topic is not an entity.
     #[test]
-    fn register_topic_entity_includes_custom_attributes() {
-        let registry = TelemetryRegistryHandle::new();
-        let mut custom = HashMap::new();
-        let _ = custom.insert(
-            "custom.identity.foo".to_string(),
-            TelemetryAttribute::new(AttributeValue::String("bar".to_string())),
-        );
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), custom);
-        let key = register_test_topic(&ctx);
-
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("topic entity registered");
-
-        assert_eq!(schema, "node.custom.topic.attrs");
-        assert!(
-            rendered.contains("custom={custom.identity.foo=bar}"),
-            "custom identity attributes missing from topic entity: {rendered}"
-        );
-        assert!(
-            rendered.contains("topic=test-topic") && rendered.contains("node.id=test-node"),
-            "base topic attributes must be preserved: {rendered}"
-        );
-    }
-
-    /// Scenario: a node with no `entity.extend.identity_attributes` registers a topic entity.
-    /// Guarantees: the entity stays on the plain topic schema and emits no empty
-    /// `custom={}` attribute.
-    #[test]
-    fn register_topic_entity_omits_empty_custom_attributes() {
-        let registry = TelemetryRegistryHandle::new();
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
-        let key = register_test_topic(&ctx);
-
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("topic entity registered");
-
-        assert_eq!(schema, "node.topic.attrs");
-        assert!(
-            !rendered.contains("custom="),
-            "nodes without custom attributes must not emit a custom attribute: {rendered}"
-        );
-    }
-
-    /// Scenario: a node registers a measurement metric set through a topic registrar.
-    /// Guarantees: the registered measurement set links to the topic entity, preserving
-    /// topic, node, and custom identity attributes when configured, and omitting empty custom attributes when not.
-    #[test]
-    fn topic_metric_registrar_links_entity_with_and_without_custom_attrs() {
+    fn topic_metric_registrar_registers_on_the_node() {
         use crate::flow_metrics::FlowInputMessageMetrics;
 
-        // Without custom attributes
         let registry = TelemetryRegistryHandle::new();
         let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
+        let node = ctx.current_node_entity();
         let registrar = ctx.metric_set_registrar_with_topic(Cow::Borrowed("test-topic"));
         let metrics = FlowInputMessageMetrics::register(&registrar);
-        let key = metrics.entity_key();
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("measurement set entity registered without custom attrs");
-        assert_eq!(schema, "node.topic.attrs");
-        assert!(
-            rendered.contains("topic=test-topic") && rendered.contains("node.id=test-node"),
-            "base topic attributes must be preserved: {rendered}"
-        );
-        assert!(
-            !rendered.contains("custom="),
-            "nodes without custom attributes must not emit a custom attribute: {rendered}"
-        );
-
-        // With custom attributes
-        let registry = TelemetryRegistryHandle::new();
-        let mut custom = HashMap::new();
-        let _ = custom.insert(
-            "custom.identity.foo".to_string(),
-            TelemetryAttribute::new(AttributeValue::String("bar".to_string())),
-        );
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), custom);
-        let registrar = ctx.metric_set_registrar_with_topic(Cow::Borrowed("test-topic"));
-        let metrics = FlowInputMessageMetrics::register(&registrar);
-        let key = metrics.entity_key();
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("measurement set entity registered with custom attrs");
-        assert_eq!(schema, "node.custom.topic.attrs");
-        assert!(
-            rendered.contains("custom={custom.identity.foo=bar}"),
-            "custom identity attributes missing from topic entity: {rendered}"
-        );
-        assert!(
-            rendered.contains("topic=test-topic") && rendered.contains("node.id=test-node"),
-            "base topic attributes must be preserved: {rendered}"
-        );
+        assert_eq!(metrics.entity_key(), node);
+        assert_eq!(registry.entity_type(node), Some("node"));
     }
 
     /// Scenario: a node registers an arbitrary child entity and metric set through generic APIs.
@@ -1540,21 +1537,23 @@ mod tests {
         let handle = NodeTelemetryHandle::new(registry.clone(), node_entity);
         let guard = NodeTelemetryGuard::new(handle.clone());
 
-        with_node_telemetry_handle(handle, || {
-            let child_entity = ctx.register_entity(NodeWithTopicAttributeSet {
-                node_attrs: ctx.node_attribute_set(),
-                topic: Cow::Borrowed("child"),
-            });
+        let base = registry.entity_count();
+
+        with_node_telemetry_handle(handle.clone(), || {
+            let child_entity = ctx.register_port_entity(node_entity, Cow::Borrowed("child"));
+            handle.track_entity(child_entity);
             let registrar = ctx.metric_set_registrar_for_entity(child_entity);
             let _metrics = FlowInputMessageMetrics::register(&registrar);
         });
 
-        assert_eq!(registry.entity_count(), 2);
+        assert_eq!(registry.entity_count(), base + 1);
         assert_eq!(registry.metric_set_count(), 1);
 
         drop(guard);
 
-        assert_eq!(registry.entity_count(), 0);
+        // The node and its child are gone; the pipeline chain registered on
+        // demand for this test remains.
+        assert_eq!(registry.entity_count(), base - 1);
         assert_eq!(registry.metric_set_count(), 0);
     }
 }

@@ -76,7 +76,7 @@ pub mod receiver;
 pub mod retained_work;
 pub mod runtime_services;
 
-mod attributes;
+pub mod attributes;
 #[cfg(feature = "bench")]
 pub mod bench_support;
 mod channel_metrics;
@@ -88,6 +88,7 @@ pub mod control;
 mod control_plane_metrics;
 pub mod effect_handler;
 pub mod engine_metrics;
+pub mod entities;
 pub mod entity_context;
 pub mod flow_metrics;
 pub(crate) mod indexed_min_heap;
@@ -563,6 +564,107 @@ pub trait ConsumerEffectHandlerExtension<PData> {
 
     /// Triggers the next step of work (if any) in Nack processing.
     async fn notify_nack(&self, nack: NackMsg<PData>) -> Result<(), Error>;
+}
+
+/// Registers the channel entity of one resolved channel and its ports.
+///
+/// The channel is registered lazily, on the first endpoint, once its mode,
+/// type, and implementation are known. Every endpoint node takes a reference
+/// on the channel, so the channel lives as long as any node it connects.
+struct ChannelEntityBuilder {
+    channel_id: Cow<'static, str>,
+    kind: ChannelKind,
+    destinations: Vec<otel_arrow_dfe_telemetry::registry::EntityKey>,
+    key: std::cell::Cell<Option<otel_arrow_dfe_telemetry::registry::EntityKey>>,
+    registry: std::cell::RefCell<Option<otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle>>,
+}
+
+impl ChannelEntityBuilder {
+    fn new(
+        channel_id: Cow<'static, str>,
+        kind: ChannelKind,
+        destinations: Vec<otel_arrow_dfe_telemetry::registry::EntityKey>,
+    ) -> Self {
+        Self {
+            channel_id,
+            kind,
+            destinations,
+            key: std::cell::Cell::new(None),
+            registry: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn channel(
+        &self,
+        ctx: &PipelineContext,
+        mode: ChannelMode,
+        r#type: ChannelType,
+        r#impl: ChannelImplementation,
+    ) -> otel_arrow_dfe_telemetry::registry::EntityKey {
+        if let Some(key) = self.key.get() {
+            return key;
+        }
+        let key = ctx.register_channel_entity(
+            self.channel_id.clone(),
+            self.kind,
+            mode,
+            r#type,
+            r#impl,
+            self.destinations.clone(),
+        );
+        self.key.set(Some(key));
+        *self.registry.borrow_mut() = Some(ctx.metrics_registry());
+        key
+    }
+
+    /// Returns the channel for a sending port, registering the port if needed.
+    fn sender(
+        &self,
+        ctx: &PipelineContext,
+        telemetry: &NodeTelemetryHandle,
+        port: &PortName,
+        mode: ChannelMode,
+        r#type: ChannelType,
+        r#impl: ChannelImplementation,
+    ) -> otel_arrow_dfe_telemetry::registry::EntityKey {
+        let channel = self.channel(ctx, mode, r#type, r#impl);
+        let registry = ctx.metrics_registry();
+        let port_key = telemetry.output_port_key(port).unwrap_or_else(|| {
+            let key = ctx.register_port_entity(telemetry.entity_key(), port.clone());
+            telemetry.add_output_channel_key(port.clone(), key);
+            key
+        });
+        let _ = registry.add_connected_to(port_key, channel);
+        if registry.retain_entity(channel) {
+            telemetry.track_entity(channel);
+        }
+        channel
+    }
+
+    /// Returns the channel for a receiving node.
+    fn receiver(
+        &self,
+        telemetry: &NodeTelemetryHandle,
+        ctx: &PipelineContext,
+        mode: ChannelMode,
+        r#type: ChannelType,
+        r#impl: ChannelImplementation,
+    ) -> otel_arrow_dfe_telemetry::registry::EntityKey {
+        let channel = self.channel(ctx, mode, r#type, r#impl);
+        if ctx.metrics_registry().retain_entity(channel) {
+            telemetry.track_entity(channel);
+        }
+        channel
+    }
+}
+
+impl Drop for ChannelEntityBuilder {
+    fn drop(&mut self) {
+        // Release the registration reference; endpoint nodes hold their own.
+        if let (Some(key), Some(registry)) = (self.key.get(), self.registry.borrow().as_ref()) {
+            let _ = registry.unregister_entity(key);
+        }
+    }
 }
 
 /// Implementation-detail module re-exporting the internal
@@ -1493,6 +1595,12 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         let node_entity_key = base_ctx.register_node_entity();
         let node_telemetry_handle =
             NodeTelemetryHandle::new(base_ctx.metrics_registry(), node_entity_key);
+        // Processors and exporters have an implicit `input` port; channels
+        // deliver to it.
+        if !matches!(node_type, NodeType::Receiver) {
+            node_telemetry_handle
+                .set_input_channel_key(base_ctx.register_port_entity(node_entity_key, "input".into()));
+        }
         // Create the guard before any fallible work so failed builds still clean up.
         let mut node_guard = Some(NodeTelemetryGuard::new(node_telemetry_handle.clone()));
         build_state.register_node(
@@ -1561,31 +1669,63 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         let channel_kind = ChannelKind::Pdata;
         let capacity = buffer_size.get() as u64;
 
+        // One channel entity per resolved channel, connected to the input port
+        // of every destination. Each output port is registered on first use and
+        // connected to the channel.
+        let channel_entity = ChannelEntityBuilder::new(
+            channel_id.clone(),
+            channel_kind,
+            dest_telemetries
+                .iter()
+                .filter_map(NodeTelemetryHandle::input_channel_key)
+                .collect(),
+        );
+        // Every sending port reports its sends on the channel, identified by
+        // the sending node and port.
         let register_sender_metrics = |ctx: &PipelineContext,
                                        telemetry: &NodeTelemetryHandle,
+                                       port: &PortName,
                                        entity_key| {
+            let registry = ctx.metrics_registry();
+            let peer = [
+                ("node.id".to_owned(), ctx.node_id().to_string()),
+                ("port.id".to_owned(), port.to_string()),
+            ];
             let metrics = PdataChannelSenderMetricSets {
-                messages: ctx
-                    .register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(entity_key),
-                failures: ctx
-                    .register_measurement_metric_set_for_entity::<ChannelSenderFailureMetrics>(
-                        entity_key,
-                    ),
+                messages: registry
+                    .register_metric_set_with_measurement_attributes_for_entity_with_extra::<
+                        ChannelSenderMetrics,
+                    >(entity_key, &peer),
+                failures: registry
+                    .register_metric_set_with_measurement_attributes_for_entity_with_extra::<
+                        ChannelSenderFailureMetrics,
+                    >(entity_key, &peer),
             };
             for key in metrics.metric_set_keys() {
                 telemetry.track_metric_set(key);
             }
             ChannelSenderMetricSets::Pdata(metrics)
         };
+        // Every receiving node reports its receives on the channel; the queue
+        // state is reported once per channel, by the first receiving end.
+        let queue_state_registered = std::cell::Cell::new(false);
         let register_receiver_metrics = |ctx: &PipelineContext,
                                          telemetry: &NodeTelemetryHandle,
                                          entity_key| {
+            let registry = ctx.metrics_registry();
+            let peer = [
+                ("node.id".to_owned(), ctx.node_id().to_string()),
+                ("port.id".to_owned(), "input".to_owned()),
+            ];
+            let state = (!queue_state_registered.replace(true)).then(|| {
+                registry.register_metric_set_for_entity::<ChannelReceiverStateMetrics>(entity_key)
+            });
             let metrics = PdataChannelReceiverMetricSets {
-                messages: ctx.register_measurement_metric_set_for_entity::<ChannelReceiverMetrics>(
-                    entity_key,
-                ),
-                state: ctx
-                    .register_metric_set_for_entity::<ChannelReceiverStateMetrics>(entity_key),
+                messages: registry
+                    .register_metric_set_with_measurement_attributes_for_entity_with_extra::<
+                        ChannelReceiverMetrics,
+                    >(entity_key, &peer),
+                state,
             };
             for key in metrics.metric_set_keys() {
                 telemetry.track_metric_set(key);
@@ -1607,17 +1747,16 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .zip(source_telemetries.iter())
                         .zip(source_ports.iter())
                     {
-                        let sender_entity_key = ctx.register_node_channel_entity(
-                            channel_id.clone(),
-                            port.clone(),
-                            channel_kind,
+                        let sender_entity_key = channel_entity.sender(
+                            ctx,
+                            telemetry,
+                            port,
                             channel_mode,
                             channel_type,
                             channel_impl,
                         );
-                        telemetry.add_output_channel_key(port.clone(), sender_entity_key);
                         let sender_metrics =
-                            register_sender_metrics(ctx, telemetry, sender_entity_key);
+                            register_sender_metrics(ctx, telemetry, port, sender_entity_key);
                         let sender = SharedSender::mpmc_with_metrics(
                             pdata_sender.clone(),
                             channel_metrics,
@@ -1631,15 +1770,13 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .iter()
                         .zip(dest_telemetries.iter())
                         .map(|(ctx, telemetry)| {
-                            let receiver_entity_key = ctx.register_node_channel_entity(
-                                channel_id.clone(),
-                                "input".into(),
-                                channel_kind,
+                            let receiver_entity_key = channel_entity.receiver(
+                                telemetry,
+                                ctx,
                                 channel_mode,
                                 channel_type,
                                 channel_impl,
                             );
-                            telemetry.set_input_channel_key(receiver_entity_key);
                             let receiver_metrics =
                                 register_receiver_metrics(ctx, telemetry, receiver_entity_key);
                             let receiver = SharedReceiver::mpmc_with_metrics(
@@ -1668,17 +1805,16 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .zip(source_telemetries.iter())
                         .zip(source_ports.iter())
                     {
-                        let sender_entity_key = ctx.register_node_channel_entity(
-                            channel_id.clone(),
-                            port.clone(),
-                            channel_kind,
+                        let sender_entity_key = channel_entity.sender(
+                            ctx,
+                            telemetry,
+                            port,
                             channel_mode,
                             channel_type,
                             channel_impl,
                         );
-                        telemetry.add_output_channel_key(port.clone(), sender_entity_key);
                         let sender_metrics =
-                            register_sender_metrics(ctx, telemetry, sender_entity_key);
+                            register_sender_metrics(ctx, telemetry, port, sender_entity_key);
                         let sender = SharedSender::mpsc_with_metrics(
                             pdata_sender.clone(),
                             channel_metrics,
@@ -1690,15 +1826,13 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     }
                     let ctx = dest_contexts.first().expect("dest_contexts is empty");
                     let telemetry = dest_telemetries.first().expect("dest_telemetries is empty");
-                    let receiver_entity_key = ctx.register_node_channel_entity(
-                        channel_id.clone(),
-                        "input".into(),
-                        channel_kind,
-                        channel_mode,
-                        channel_type,
-                        channel_impl,
-                    );
-                    telemetry.set_input_channel_key(receiver_entity_key);
+                    let receiver_entity_key = channel_entity.receiver(
+                                telemetry,
+                                ctx,
+                                channel_mode,
+                                channel_type,
+                                channel_impl,
+                            );
                     let receiver_metrics =
                         register_receiver_metrics(ctx, telemetry, receiver_entity_key);
                     let pdata_receiver = SharedReceiver::mpsc_with_metrics(
@@ -1725,17 +1859,16 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .zip(source_telemetries.iter())
                         .zip(source_ports.iter())
                     {
-                        let sender_entity_key = ctx.register_node_channel_entity(
-                            channel_id.clone(),
-                            port.clone(),
-                            channel_kind,
+                        let sender_entity_key = channel_entity.sender(
+                            ctx,
+                            telemetry,
+                            port,
                             channel_mode,
                             channel_type,
                             channel_impl,
                         );
-                        telemetry.add_output_channel_key(port.clone(), sender_entity_key);
                         let sender_metrics =
-                            register_sender_metrics(ctx, telemetry, sender_entity_key);
+                            register_sender_metrics(ctx, telemetry, port, sender_entity_key);
                         let sender = LocalSender::mpmc_with_metrics(
                             pdata_sender.clone(),
                             channel_metrics,
@@ -1749,15 +1882,13 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .iter()
                         .zip(dest_telemetries.iter())
                         .map(|(ctx, telemetry)| {
-                            let receiver_entity_key = ctx.register_node_channel_entity(
-                                channel_id.clone(),
-                                "input".into(),
-                                channel_kind,
+                            let receiver_entity_key = channel_entity.receiver(
+                                telemetry,
+                                ctx,
                                 channel_mode,
                                 channel_type,
                                 channel_impl,
                             );
-                            telemetry.set_input_channel_key(receiver_entity_key);
                             let receiver_metrics =
                                 register_receiver_metrics(ctx, telemetry, receiver_entity_key);
                             let receiver = LocalReceiver::mpmc_with_metrics(
@@ -1787,17 +1918,16 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .zip(source_telemetries.iter())
                         .zip(source_ports.iter())
                     {
-                        let sender_entity_key = ctx.register_node_channel_entity(
-                            channel_id.clone(),
-                            port.clone(),
-                            channel_kind,
+                        let sender_entity_key = channel_entity.sender(
+                            ctx,
+                            telemetry,
+                            port,
                             channel_mode,
                             channel_type,
                             channel_impl,
                         );
-                        telemetry.add_output_channel_key(port.clone(), sender_entity_key);
                         let sender_metrics =
-                            register_sender_metrics(ctx, telemetry, sender_entity_key);
+                            register_sender_metrics(ctx, telemetry, port, sender_entity_key);
                         let sender = LocalSender::mpsc_with_metrics(
                             pdata_sender.clone(),
                             channel_metrics,
@@ -1809,15 +1939,13 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     }
                     let ctx = dest_contexts.first().expect("dest_contexts is empty");
                     let telemetry = dest_telemetries.first().expect("dest_telemetries is empty");
-                    let receiver_entity_key = ctx.register_node_channel_entity(
-                        channel_id.clone(),
-                        "input".into(),
-                        channel_kind,
-                        channel_mode,
-                        channel_type,
-                        channel_impl,
-                    );
-                    telemetry.set_input_channel_key(receiver_entity_key);
+                    let receiver_entity_key = channel_entity.receiver(
+                                telemetry,
+                                ctx,
+                                channel_mode,
+                                channel_type,
+                                channel_impl,
+                            );
                     let receiver_metrics =
                         register_receiver_metrics(ctx, telemetry, receiver_entity_key);
                     let pdata_receiver = LocalReceiver::mpsc_with_metrics(
@@ -1844,15 +1972,14 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .zip(source_telemetries.iter())
                         .zip(source_ports.iter())
                     {
-                        let sender_entity_key = ctx.register_node_channel_entity(
-                            channel_id.clone(),
-                            port.clone(),
-                            channel_kind,
+                        let _sender_entity_key = channel_entity.sender(
+                            ctx,
+                            telemetry,
+                            port,
                             channel_mode,
                             channel_type,
                             channel_impl,
                         );
-                        telemetry.add_output_channel_key(port.clone(), sender_entity_key);
                         let sender = SharedSender::mpmc(pdata_sender.clone());
                         pdata_senders.push(Sender::Shared(sender));
                     }
@@ -1860,15 +1987,13 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .iter()
                         .zip(dest_telemetries.iter())
                         .map(|(ctx, telemetry)| {
-                            let receiver_entity_key = ctx.register_node_channel_entity(
-                                channel_id.clone(),
-                                "input".into(),
-                                channel_kind,
+                            let _receiver_entity_key = channel_entity.receiver(
+                                telemetry,
+                                ctx,
                                 channel_mode,
                                 channel_type,
                                 channel_impl,
                             );
-                            telemetry.set_input_channel_key(receiver_entity_key);
                             Receiver::Shared(SharedReceiver::mpmc(pdata_receiver.clone()))
                         })
                         .collect::<Vec<_>>();
@@ -1886,29 +2011,26 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .zip(source_telemetries.iter())
                         .zip(source_ports.iter())
                     {
-                        let sender_entity_key = ctx.register_node_channel_entity(
-                            channel_id.clone(),
-                            port.clone(),
-                            channel_kind,
+                        let _sender_entity_key = channel_entity.sender(
+                            ctx,
+                            telemetry,
+                            port,
                             channel_mode,
                             channel_type,
                             channel_impl,
                         );
-                        telemetry.add_output_channel_key(port.clone(), sender_entity_key);
                         let sender = SharedSender::mpsc(pdata_sender.clone());
                         pdata_senders.push(Sender::Shared(sender));
                     }
                     let ctx = dest_contexts.first().expect("dest_contexts is empty");
                     let telemetry = dest_telemetries.first().expect("dest_telemetries is empty");
-                    let receiver_entity_key = ctx.register_node_channel_entity(
-                        channel_id.clone(),
-                        "input".into(),
-                        channel_kind,
-                        channel_mode,
-                        channel_type,
-                        channel_impl,
-                    );
-                    telemetry.set_input_channel_key(receiver_entity_key);
+                    let _receiver_entity_key = channel_entity.receiver(
+                                telemetry,
+                                ctx,
+                                channel_mode,
+                                channel_type,
+                                channel_impl,
+                            );
                     Ok((
                         pdata_senders,
                         vec![Receiver::Shared(SharedReceiver::mpsc(pdata_receiver))],
@@ -1927,15 +2049,14 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .zip(source_telemetries.iter())
                         .zip(source_ports.iter())
                     {
-                        let sender_entity_key = ctx.register_node_channel_entity(
-                            channel_id.clone(),
-                            port.clone(),
-                            channel_kind,
+                        let _sender_entity_key = channel_entity.sender(
+                            ctx,
+                            telemetry,
+                            port,
                             channel_mode,
                             channel_type,
                             channel_impl,
                         );
-                        telemetry.add_output_channel_key(port.clone(), sender_entity_key);
                         let sender = LocalSender::mpmc(pdata_sender.clone());
                         pdata_senders.push(Sender::Local(sender));
                     }
@@ -1943,15 +2064,13 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .iter()
                         .zip(dest_telemetries.iter())
                         .map(|(ctx, telemetry)| {
-                            let receiver_entity_key = ctx.register_node_channel_entity(
-                                channel_id.clone(),
-                                "input".into(),
-                                channel_kind,
+                            let _receiver_entity_key = channel_entity.receiver(
+                                telemetry,
+                                ctx,
                                 channel_mode,
                                 channel_type,
                                 channel_impl,
                             );
-                            telemetry.set_input_channel_key(receiver_entity_key);
                             Receiver::Local(LocalReceiver::mpmc(pdata_receiver.clone()))
                         })
                         .collect::<Vec<_>>();
@@ -1970,29 +2089,26 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .zip(source_telemetries.iter())
                         .zip(source_ports.iter())
                     {
-                        let sender_entity_key = ctx.register_node_channel_entity(
-                            channel_id.clone(),
-                            port.clone(),
-                            channel_kind,
+                        let _sender_entity_key = channel_entity.sender(
+                            ctx,
+                            telemetry,
+                            port,
                             channel_mode,
                             channel_type,
                             channel_impl,
                         );
-                        telemetry.add_output_channel_key(port.clone(), sender_entity_key);
                         let sender = LocalSender::mpsc(pdata_sender.clone());
                         pdata_senders.push(Sender::Local(sender));
                     }
                     let ctx = dest_contexts.first().expect("dest_contexts is empty");
                     let telemetry = dest_telemetries.first().expect("dest_telemetries is empty");
-                    let receiver_entity_key = ctx.register_node_channel_entity(
-                        channel_id.clone(),
-                        "input".into(),
-                        channel_kind,
-                        channel_mode,
-                        channel_type,
-                        channel_impl,
-                    );
-                    telemetry.set_input_channel_key(receiver_entity_key);
+                    let _receiver_entity_key = channel_entity.receiver(
+                                telemetry,
+                                ctx,
+                                channel_mode,
+                                channel_type,
+                                channel_impl,
+                            );
                     Ok((
                         pdata_senders,
                         vec![Receiver::Local(LocalReceiver::mpsc(pdata_receiver))],

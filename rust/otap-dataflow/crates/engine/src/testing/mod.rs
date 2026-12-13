@@ -15,7 +15,6 @@
 //! submodules.
 
 use crate::Interests;
-use crate::attributes::{ExtensionScopeAttributeSet, PipelineAttributeSet};
 use crate::context::{ControllerContext, ExtensionContext, PipelineContext};
 use crate::control::NodeControlMsg;
 use crate::runtime::build_local_runtime;
@@ -80,7 +79,7 @@ pub fn instrumented_shared_mpmc<T: crate::Unwindable>(
     });
     let receiver_metrics = ChannelReceiverMetricSets::Pdata(PdataChannelReceiverMetricSets {
         messages: ctx.register_measurement_metric_set_for_entity(entity),
-        state: ctx.register_metric_set_for_entity(entity),
+        state: Some(ctx.register_metric_set_for_entity(entity)),
     });
     let mut metrics = ChannelMetricsRegistry::default();
     let depth = SharedChannelQueueDepth::default();
@@ -250,12 +249,10 @@ pub fn single_node_test_context<PData: 'static + Clone + std::fmt::Debug>(
 pub fn test_extension_ctx() -> (ExtensionContext, TelemetryRegistryHandle) {
     let registry = TelemetryRegistryHandle::new();
     let controller = ControllerContext::new(registry.clone());
-    let scope = ExtensionScopeAttributeSet::pipeline(PipelineAttributeSet {
-        pipeline_group_id: "test_group".into(),
-        pipeline_id: "test_pipeline".into(),
-        ..PipelineAttributeSet::default()
-    });
-    (ExtensionContext::new(controller, scope), registry)
+    let host = controller
+        .pipeline_context_with("test_group".into(), "test_pipeline".into(), 0, 1, 0)
+        .register_pipeline_entity();
+    (ExtensionContext::new(controller, host), registry)
 }
 
 /// Create a minimal extension effect handler for tests that run an extension directly.

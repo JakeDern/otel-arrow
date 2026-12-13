@@ -164,8 +164,17 @@ impl ExtensionMetricsMonitor {
         if self.interval.is_none() {
             return;
         }
-        let lifecycle_metrics =
-            host_ctx.register_metric_set_for_entity::<ExtensionLifecycleMetrics>(entity_key);
+        // The local and shared variants of an extension share its entity; the
+        // variant distinguishes their lifecycle series.
+        let lifecycle_metrics = host_ctx
+            .metrics_registry()
+            .register_metric_set_for_entity_with_extra::<ExtensionLifecycleMetrics>(
+                entity_key,
+                &[(
+                    "extension.variant".to_owned(),
+                    key.variant.as_str().to_owned(),
+                )],
+            );
         let mut entry = ExtensionMonitorEntry {
             key,
             state: ExtensionRuntimeState::Spawned,

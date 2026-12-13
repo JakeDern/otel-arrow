@@ -73,9 +73,11 @@ fn make_output_metrics(
             let mut keys = h.output_channel_keys();
             keys.sort_by(|a, b| a.0.cmp(&b.0));
             keys.iter()
-                .map(|(_, key)| {
+                .map(|(port, _)| {
                     NodeOutputMetrics::register(
-                        &pipeline_context.metric_set_registrar_for_entity(*key),
+                        &pipeline_context
+                            .metric_set_registrar_for_entity(h.entity_key())
+                            .with_attribute("port.id", port.to_string()),
                     )
                 })
                 .collect()
@@ -94,9 +96,11 @@ fn make_output_completion_metrics(
             let mut keys = h.output_channel_keys();
             keys.sort_by(|a, b| a.0.cmp(&b.0));
             keys.iter()
-                .map(|(_, key)| {
+                .map(|(port, _)| {
                     NodeCompletionMetrics::register(
-                        &pipeline_context.metric_set_registrar_for_entity(*key),
+                        &pipeline_context
+                            .metric_set_registrar_for_entity(h.entity_key())
+                            .with_attribute("port.id", port.to_string()),
                     )
                 })
                 .collect()
@@ -115,9 +119,11 @@ fn make_output_item_metrics(
             let mut keys = h.output_channel_keys();
             keys.sort_by(|a, b| a.0.cmp(&b.0));
             keys.iter()
-                .map(|(_, key)| {
+                .map(|(port, _)| {
                     NodeOutputItemMetrics::register(
-                        &pipeline_context.metric_set_registrar_for_entity(*key),
+                        &pipeline_context
+                            .metric_set_registrar_for_entity(h.entity_key())
+                            .with_attribute("port.id", port.to_string()),
                     )
                 })
                 .collect()
@@ -136,9 +142,11 @@ fn make_output_size_metrics(
             let mut keys = h.output_channel_keys();
             keys.sort_by(|a, b| a.0.cmp(&b.0));
             keys.iter()
-                .map(|(_, key)| {
+                .map(|(port, _)| {
                     NodeOutputSizeMetrics::register(
-                        &pipeline_context.metric_set_registrar_for_entity(*key),
+                        &pipeline_context
+                            .metric_set_registrar_for_entity(h.entity_key())
+                            .with_attribute("port.id", port.to_string()),
                     )
                 })
                 .collect()
@@ -169,7 +177,7 @@ fn make_node_metric_handles(
     let input = if input_metrics_enabled {
         telemetry_handle
             .as_ref()
-            .and_then(|h| h.input_channel_key())
+            .map(|h| h.entity_key())
             .map(|key| {
                 NodeInputMetrics::register(&pipeline_context.metric_set_registrar_for_entity(key))
             })
@@ -179,7 +187,7 @@ fn make_node_metric_handles(
     let input_completion = if completion_duration_enabled && has_input {
         telemetry_handle
             .as_ref()
-            .and_then(|h| h.input_channel_key())
+            .map(|h| h.entity_key())
             .map(|key| {
                 NodeCompletionMetrics::register(
                     &pipeline_context.metric_set_registrar_for_entity(key),
@@ -191,7 +199,7 @@ fn make_node_metric_handles(
     let input_size = if size_enabled && has_input {
         telemetry_handle
             .as_ref()
-            .and_then(|h| h.input_channel_key())
+            .map(|h| h.entity_key())
             .map(|key| {
                 NodeInputSizeMetrics::register(
                     &pipeline_context.metric_set_registrar_for_entity(key),
@@ -203,7 +211,7 @@ fn make_node_metric_handles(
     let input_items = if item_counts_enabled && has_input {
         telemetry_handle
             .as_ref()
-            .and_then(|h| h.input_channel_key())
+            .map(|h| h.entity_key())
             .map(|key| {
                 NodeInputItemMetrics::register(
                     &pipeline_context.metric_set_registrar_for_entity(key),
@@ -802,11 +810,10 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             if processor.runtime_requirements().makes_drop_decisions
                 && let Some(candidate) = flow_metric_state.decision_candidates.get(&node_id.index)
             {
-                let mut attrs = candidate.attrs.clone();
-                attrs.decision = std::borrow::Cow::Owned(node_id.name.to_string());
-                let entity_key = pipeline_context.metrics_registry().register_entity(attrs);
                 flow_dropped_items_metric = Some(FlowDroppedItemsMetrics::register(
-                    &pipeline_context.metric_set_registrar_for_entity(entity_key),
+                    &pipeline_context
+                        .metric_set_registrar_for_entity(candidate.flow_entity)
+                        .with_attribute("node.id", node_id.name.to_string()),
                 ));
             }
             let fut = async move {
@@ -1290,9 +1297,7 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::attributes::{
-        ChannelImplementation, ChannelKind, ChannelMode, ChannelType, EngineEntityAttributeSet,
-    };
+    use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
     use crate::channel_metrics::ChannelSenderMetrics;
     use crate::config::{ExporterConfig, ReceiverConfig};
     use crate::context::ControllerContext;
@@ -1494,7 +1499,7 @@ mod tests {
         let reporter = metrics_system.reporter();
         let collector_task = tokio::spawn(metrics_system.collector().run_collection_loop());
 
-        let entity_key = registry.register_entity(EngineEntityAttributeSet);
+        let entity_key = registry.engine_entity();
         let telemetry_handle = NodeTelemetryHandle::new(registry.clone(), entity_key);
         let telemetry_guard = NodeTelemetryGuard::new(telemetry_handle.clone());
         let mut metric_set = telemetry_handle

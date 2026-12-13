@@ -269,12 +269,16 @@ pub(crate) struct ControlChannelSenderMetricSets {
 
 pub(crate) struct PdataChannelReceiverMetricSets {
     pub(crate) messages: MeasurementMetricSet<ChannelReceiverMetrics>,
-    pub(crate) state: MetricSet<ChannelReceiverStateMetrics>,
+    /// Queue state of the channel. Reported by exactly one receiving end, since
+    /// every end of a channel observes the same queue.
+    pub(crate) state: Option<MetricSet<ChannelReceiverStateMetrics>>,
 }
 
 impl PdataChannelReceiverMetricSets {
-    pub(crate) fn metric_set_keys(&self) -> [MetricSetKey; 2] {
-        [self.messages.metric_set_key(), self.state.metric_set_key()]
+    pub(crate) fn metric_set_keys(&self) -> Vec<MetricSetKey> {
+        let mut keys = vec![self.messages.metric_set_key()];
+        keys.extend(self.state.as_ref().map(|s| s.metric_set_key()));
+        keys
     }
 }
 
@@ -478,8 +482,10 @@ impl<Q: ChannelQueueDepth> ChannelReceiverMetricsState<Q> {
         let queue_depth = self.queue_depth.current().min(self.capacity);
         match &mut self.metrics {
             ChannelReceiverMetricSets::Pdata(metrics) => {
-                metrics.state.queue_depth.set(queue_depth);
-                metrics.state.capacity.set(self.capacity);
+                if let Some(state) = metrics.state.as_mut() {
+                    state.queue_depth.set(queue_depth);
+                    state.capacity.set(self.capacity);
+                }
             }
             ChannelReceiverMetricSets::Control(metrics) => {
                 metrics.metrics.queue_depth.set(queue_depth);
@@ -497,7 +503,10 @@ impl<Q: ChannelQueueDepth> ChannelReceiverMetricsState<Q> {
         match &mut self.metrics {
             ChannelReceiverMetricSets::Pdata(metrics) => {
                 metrics_reporter.report_measurement(&mut metrics.messages)?;
-                metrics_reporter.report(&mut metrics.state)
+                match metrics.state.as_mut() {
+                    Some(state) => metrics_reporter.report(state),
+                    None => Ok(()),
+                }
             }
             ChannelReceiverMetricSets::Control(metrics) => {
                 metrics_reporter.report(&mut metrics.metrics)
@@ -510,7 +519,9 @@ impl<Q: ChannelQueueDepth> ChannelReceiverMetricsState<Q> {
         match &mut self.metrics {
             ChannelReceiverMetricSets::Pdata(metrics) => {
                 let mut snapshots = metrics.messages.terminal_snapshots();
-                snapshots.extend(metrics.state.terminal_snapshots());
+                if let Some(state) = metrics.state.as_mut() {
+                    snapshots.extend(state.terminal_snapshots());
+                }
                 snapshots
             }
             ChannelReceiverMetricSets::Control(metrics) => metrics.metrics.terminal_snapshots(),
@@ -642,7 +653,7 @@ mod tests {
     ) -> ChannelReceiverMetricSets {
         ChannelReceiverMetricSets::Pdata(PdataChannelReceiverMetricSets {
             messages: pipeline_ctx.register_measurement_metric_set_for_entity(entity_key),
-            state: pipeline_ctx.register_metric_set_for_entity(entity_key),
+            state: Some(pipeline_ctx.register_metric_set_for_entity(entity_key)),
         })
     }
 
@@ -830,8 +841,8 @@ mod tests {
             let ChannelReceiverMetricSets::Pdata(metrics) = &metrics.metrics else {
                 panic!("expected pdata receiver metrics");
             };
-            assert_eq!(metrics.state.queue_depth.get(), 1);
-            assert_eq!(metrics.state.capacity.get(), 1);
+            assert_eq!(metrics.state.as_ref().unwrap().queue_depth.get(), 1);
+            assert_eq!(metrics.state.as_ref().unwrap().capacity.get(), 1);
         }
 
         let received = receiver.try_recv().unwrap();
