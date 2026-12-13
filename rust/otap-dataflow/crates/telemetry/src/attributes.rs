@@ -100,6 +100,17 @@ pub trait AttributeSetHandler {
         AttributeIterator::from_values(self.descriptor().fields, self.attribute_values())
     }
 
+    /// Returns the entity type when these are the projected scope attributes of
+    /// a typed entity (RFC 0012).
+    fn entity_type(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Returns the uid of the typed entity these scope attributes belong to.
+    fn entity_uid(&self) -> Option<crate::entity::Uid> {
+        None
+    }
+
     /// Returns the schema name for this attribute set (e.g., "pipeline.attrs").
     fn schema_name(&self) -> &'static str {
         self.descriptor().name

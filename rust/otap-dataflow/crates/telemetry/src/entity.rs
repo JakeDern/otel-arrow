@@ -152,6 +152,8 @@ pub struct EntityAttributeSet {
     descriptor: &'static AttributesDescriptor,
     /// Entity type for typed entities; used as the instrumentation scope name.
     entity_type: Option<&'static str>,
+    /// Uid of the typed entity.
+    uid: Option<Uid>,
     values: Arc<[AttributeValue]>,
     // Precomputed sorted indices of attributes by key for efficient equality and hashing.
     sorted_indices: Arc<[usize]>,
@@ -229,18 +231,27 @@ impl AttributeSetHandler for EntityAttributeSet {
     fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
         std::borrow::Cow::Borrowed(&self.values)
     }
+
+    fn entity_type(&self) -> Option<&'static str> {
+        self.entity_type
+    }
+
+    fn entity_uid(&self) -> Option<Uid> {
+        self.uid
+    }
 }
 
 impl EntityAttributeSet {
     fn new(attrs: impl AttributeSetHandler) -> Self {
         let descriptor = attrs.descriptor();
         let values: Arc<[AttributeValue]> = attrs.attribute_values().into();
-        Self::from_parts(descriptor, None, values)
+        Self::from_parts(descriptor, None, None, values)
     }
 
     fn from_parts(
         descriptor: &'static AttributesDescriptor,
         entity_type: Option<&'static str>,
+        uid: Option<Uid>,
         values: Arc<[AttributeValue]>,
     ) -> Self {
         assert_eq!(
@@ -259,16 +270,12 @@ impl EntityAttributeSet {
         Self {
             descriptor,
             entity_type,
+            uid,
             values,
             sorted_indices: indices.into(),
         }
     }
 
-    /// Returns the entity type for typed entities.
-    #[must_use]
-    pub fn entity_type(&self) -> Option<&'static str> {
-        self.entity_type
-    }
 }
 
 impl PartialEq for EntityAttributeSet {
@@ -490,6 +497,7 @@ impl EntityRegistry {
         let attrs = Arc::new(EntityAttributeSet::from_parts(
             attrs_descriptor,
             Some(descriptor.entity_type),
+            Some(uid),
             scope_values.into(),
         ));
 

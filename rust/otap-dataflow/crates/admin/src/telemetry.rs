@@ -106,6 +106,12 @@ struct MetricSetWithMetadata {
     brief: String,
     /// Attributes associated with this metric set.
     attributes: HashMap<String, AttributeValue>,
+    /// Type of the entity the metric set belongs to (RFC 0012).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity_type: Option<&'static str>,
+    /// Uid of the entity the metric set belongs to; joins with `/api/v1/entities`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity_uid: Option<String>,
     /// Individual metrics within this set.
     metrics: Vec<MetricDataPointWithMetadata>,
 }
@@ -731,6 +737,8 @@ fn groups_with_metadata(groups: &[AggregateGroup]) -> Vec<MetricSetWithMetadata>
                 name: g.name.clone(),
                 brief: String::new(),
                 attributes: g.attributes.clone(),
+                entity_type: None,
+                entity_uid: None,
                 metrics,
             });
         }
@@ -1262,6 +1270,8 @@ fn collect_metrics_snapshot(
                     name: descriptor.name.to_owned(),
                     brief: String::new(), // MetricsDescriptor doesn't have description field
                     attributes: attrs_map,
+                    entity_type: attributes.entity_type(),
+                    entity_uid: attributes.entity_uid().map(|uid| uid.to_string()),
                     metrics,
                 });
             }
@@ -1305,6 +1315,8 @@ fn collect_metrics_snapshot_and_reset(
                     name: descriptor.name.to_owned(),
                     brief: "".to_owned(),
                     attributes: attrs_map,
+                    entity_type: attributes.entity_type(),
+                    entity_uid: attributes.entity_uid().map(|uid| uid.to_string()),
                     metrics,
                 });
             }
@@ -1533,7 +1545,15 @@ fn format_prometheus_text(
             );
         }
 
+        let typed = attributes.entity_type().is_some();
         for (field, value) in metrics_iter {
+            let qualified;
+            let field = if typed {
+                qualified = qualified_metric_field(descriptor, field);
+                &qualified
+            } else {
+                field
+            };
             match value {
                 MetricValue::U64(_) | MetricValue::F64(_) => {
                     collect_scalar_metric(&mut groups, field, value, &base_labels, &ts_suffix);
@@ -1561,6 +1581,26 @@ fn format_prometheus_text(
     out
 }
 
+/// Returns `field` renamed to `<metric set>.<field>`, matching the OTLP metric
+/// name. Needed once every metric set of an entity shares one scope, since
+/// different metric sets of an entity reuse field names.
+fn qualified_metric_field(descriptor: &MetricsDescriptor, field: &MetricsField) -> MetricsField {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+    static NAMES: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
+    let joined = format!("{}.{}", descriptor.name, field.name);
+    let mut names = NAMES.lock().expect("qualified names lock");
+    let name = match names.get(joined.as_str()) {
+        Some(name) => *name,
+        None => {
+            let leaked: &'static str = Box::leak(joined.into_boxed_str());
+            let _ = names.insert(leaked);
+            leaked
+        }
+    };
+    MetricsField { name, ..*field }
+}
+
 /// Merges scope and item attributes into valid Prometheus labels.
 ///
 /// The OpenTelemetry Prometheus compatibility specification requires values from
@@ -1574,11 +1614,16 @@ fn merge_prometheus_metric_labels(
 ) -> HashMap<String, String> {
     let mut entries = Vec::new();
 
-    if !descriptor.name.is_empty() {
+    // The scope of a typed entity is named after its entity type; metric
+    // names are then qualified with the metric set name (see
+    // `qualified_metric_field`). Attribute-set entities keep the metric set
+    // name as the scope name.
+    let scope_name = scope_attributes.entity_type().unwrap_or(descriptor.name);
+    if !scope_name.is_empty() {
         entries.push((
             "otel_scope_name".to_string(),
             "otel_scope_name".to_string(),
-            descriptor.name.to_string(),
+            scope_name.to_string(),
         ));
     }
 
