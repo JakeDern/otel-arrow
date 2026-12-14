@@ -20,7 +20,7 @@ use std::borrow::Cow;
 #[derive(Debug, Clone)]
 pub struct NumaNode {
     /// NUMA node identifier.
-    #[metadata]
+    #[scope]
     pub id: u64,
 }
 

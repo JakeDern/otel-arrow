@@ -32,11 +32,12 @@ export function aggregateMetricSets(metricSets) {
   const groups = new Map();
   metricSets.forEach((set) => {
     // Instances of a pipeline on different cores differ only by their
-    // pipeline_instance uid and core.id (from runs_on); collapse them on the
-    // entity's pipeline-level path.
+    // pipeline_instance uid and placement (numa_node.id, core.id from
+    // runs_on); collapse them on the entity's pipeline-level path.
     const attrs = normalizeAttributes(set.attributes || {});
     const mergedAttrs = { ...attrs };
     delete mergedAttrs["pipeline_instance.uid"];
+    delete mergedAttrs["numa_node.id"];
     delete mergedAttrs["core.id"];
     const context = set.context || null;
     const attrEntries = Object.entries(mergedAttrs).sort(([a], [b]) =>

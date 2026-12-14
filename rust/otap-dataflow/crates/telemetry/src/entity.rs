@@ -186,9 +186,6 @@ struct TypedEntity {
     values: Vec<AttributeValue>,
     extra: Option<BTreeMap<String, AttributeValue>>,
     relationships: Vec<Relationship>,
-    /// This entity's own contribution to scopes (uid if ephemeral, prefixed
-    /// scope attributes). Used when another entity `runs_on` this one.
-    own_scope: Vec<(&'static str, AttributeValue)>,
 }
 
 #[derive(Clone, Copy)]
@@ -472,21 +469,29 @@ impl EntityRegistry {
             scope_values.push(value.clone());
         }
         // Targets of runs_on/member_of apply to every signal of the entity, so
-        // their scope attributes follow the entity's own on the scope (and are
-        // inherited by contained entities through the parent's scope).
+        // the target's projected scope (its own containment chain, e.g.
+        // numa_node.id then core.id) follows the entity's own contribution, and
+        // is inherited by contained entities through the parent's scope. The
+        // target's custom attributes are not projected.
         for rel in &relationships {
             if !rel.kind.projects_target_onto_scope() {
                 continue;
             }
-            if let Some(target) = self.entities.get(rel.target).and_then(|e| e.typed.as_ref()) {
-                for (key, value) in &target.own_scope {
-                    debug_assert!(
-                        !scope_keys.contains(key),
-                        "projected scope attribute `{key}` is provided more than once"
-                    );
-                    scope_keys.push(key);
-                    scope_values.push(value.clone());
+            let Some(target) = self.entities.get(rel.target) else {
+                continue;
+            };
+            let fields = target.attrs.descriptor.fields.iter();
+            for (field, value) in fields.zip(target.attrs.values.iter()) {
+                if field.key == "custom" {
+                    continue;
                 }
+                debug_assert!(
+                    !scope_keys.contains(&field.key),
+                    "projected scope attribute `{}` is provided more than once",
+                    field.key
+                );
+                scope_keys.push(field.key);
+                scope_values.push(value.clone());
             }
         }
         if let Some(extra) = extra.as_ref().filter(|m| !m.is_empty()) {
@@ -520,7 +525,6 @@ impl EntityRegistry {
                 values,
                 extra,
                 relationships,
-                own_scope,
             }),
             refs: 1,
         })
@@ -816,10 +820,18 @@ mod typed_tests {
     use otel_arrow_dfe_telemetry_macros::entity;
     use std::borrow::Cow;
 
+    #[entity(type = "numa_node", lifetime = "stable")]
+    struct NumaNode {
+        #[scope]
+        id: u64,
+    }
+
     #[entity(type = "core", lifetime = "stable")]
     struct Core {
         #[scope]
         id: u64,
+        #[part_of]
+        numa_node: EntityKey,
     }
 
     #[entity(type = "pipeline", lifetime = "ephemeral")]
@@ -863,7 +875,8 @@ mod typed_tests {
 
     fn chain(registry: &mut EntityRegistry) -> (EntityKey, EntityKey, EntityKey, EntityKey) {
         let engine = registry.register_typed(&EngineEntity {}, None, None);
-        let core = registry.register_typed(&Core { id: 3 }, None, None);
+        let numa_node = registry.register_typed(&NumaNode { id: 1 }, None, None);
+        let core = registry.register_typed(&Core { id: 3, numa_node }, None, None);
         let pipeline = registry.register_typed(
             &Pipeline {
                 id: "main".into(),
@@ -887,8 +900,8 @@ mod typed_tests {
     /// Scenario: a node is registered under a pipeline instance that runs on a core.
     /// Guarantees: the scope is the part_of chain (uids of ephemeral entities,
     /// prefixed scope attributes, no metadata, nothing from the resource-level
-    /// engine), with core.id from the instance's runs_on placed right after the
-    /// instance uid and inherited by the node.
+    /// engine), with the scope of the instance's runs_on target (numa_node.id,
+    /// core.id) placed right after the instance uid and inherited by the node.
     #[test]
     fn projects_part_of_chain_and_runs_on_onto_scope() {
         let mut registry = EntityRegistry::default();
@@ -912,13 +925,15 @@ mod typed_tests {
                 "pipeline.uid",
                 "pipeline.id",
                 "pipeline_instance.uid",
+                "numa_node.id",
                 "core.id",
                 "node.id"
             ]
         );
         assert_eq!(scope[0].1, registry.uid(pipeline).unwrap().to_string());
-        assert_eq!(scope[3].1, "3");
-        assert_eq!(scope[4].1, "batch");
+        assert_eq!(scope[3].1, "1");
+        assert_eq!(scope[4].1, "3");
+        assert_eq!(scope[5].1, "batch");
         assert_eq!(registry.get(node).unwrap().entity_type(), Some("node"));
     }
 
@@ -927,8 +942,8 @@ mod typed_tests {
     #[test]
     fn typed_entities_are_never_deduplicated() {
         let mut registry = EntityRegistry::default();
-        let a = registry.register_typed(&Core { id: 1 }, None, None);
-        let b = registry.register_typed(&Core { id: 1 }, None, None);
+        let a = registry.register_typed(&NumaNode { id: 1 }, None, None);
+        let b = registry.register_typed(&NumaNode { id: 1 }, None, None);
         assert_ne!(a, b);
         assert_ne!(registry.uid(a), registry.uid(b));
         assert_eq!(registry.len(), 2);
