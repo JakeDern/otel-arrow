@@ -39,18 +39,20 @@ Branch: `rfc-entity-reporting-poc/entity-model` (off `rfc-entity-reporting-3`).
    integration, and the UI tests.
 2. **Less redundant, same information.**
    - Scopes drop by about 68% on every workload.
-   - OTLP drops 26-45% raw and 13-33% gzip.
+   - OTLP drops 24-42% raw and 10-32% gzip.
    - Series are conserved, apart from duplicated queue gauges, which are
      removed.
    - Every dimension on main is kept, under the same key or a renamed one
      (see [Dimension parity](#dimension-parity)). Placement (`numa_node.id`,
      `core.id`) stays on the scope, as on main.
-   - Prometheus text exposition is 12-16% smaller on topology and 5% larger
-     on topic (4 small pipelines). Only `pipeline.uid` is on scopes; with the
-     uid of every pipeline group, pipeline, and instance it was up to 25%
-     larger (see [Uid placement](#uid-placement)). Placing every attribute,
-     including descriptive ones, on scopes makes it 10-19% larger still (see
-     [All attributes on scope](#all-attributes-on-scope)).
+   - Prometheus text exposition is 0-3% larger on topology and 15% larger on
+     topic (4 small pipelines), because every scope attribute is a label on
+     every sample. With descriptive attributes off the scope it was 12-16%
+     smaller on topology (see
+     [All attributes on scope](#all-attributes-on-scope)). Only
+     `pipeline.uid` is on scopes; with the uid of every pipeline group,
+     pipeline, and instance it was up to 25% larger (see
+     [Uid placement](#uid-placement)).
 3. **More stable for consumers.** The UI no longer infers structure from
    metric scope names and attribute aliases. Pipelines, cores, nodes, ports,
    channels, and edges come from typed relationships, and metrics join by
@@ -74,43 +76,45 @@ Method:
   complete export (the largest request).
 - "Whole run" figures are the union over every export window, with uid
   values normalized between runs.
-- "POC" places only `scope` attributes on scopes (the default), and only
-  `pipeline` declares `scope_uid`. "All uids" is the previous iteration, with
-  the uid of every pipeline group, pipeline, and pipeline instance on scopes.
+- "POC" is the adopted shape (commit `8221c659d`): every entity attribute is
+  on the scope, and only `pipeline` declares `scope_uid`. "Descriptive off" is
+  the previous iteration (`1b623300d`), with descriptive attributes such as
+  `node.urn` off the scope. The cost of every uid on scopes is in
+  [Uid placement](#uid-placement).
 - `runs_on` and `member_of` targets are projected onto the scope. The
   first POC version put them on data points;
   [the table below](#runs_on-on-scope-vs-data-points) isolates that change.
 
-| Workload | Measure | Baseline | POC | Change | All uids |
+| Workload | Measure | Baseline | POC | Change | Descriptive off |
 | --- | --- | ---: | ---: | ---: | ---: |
-| topology | OTLP bytes, raw | 105,747 | 58,171 | -45.0% | -42.5% |
-| | OTLP bytes, gzip | 10,845 | 9,448 | -12.9% | -12.5% |
-| | Scopes | 86 | 27 | -68.6% | -68.6% |
-| | Distinct series (whole run) | 239 | 237 | -0.8% | -0.8% |
-| | Scope attribute bytes | 19,211 | 4,448 | -76.8% | -67.2% |
-| | Data point attribute bytes | 2,619 | 3,527 | +34.7% | +34.7% |
-| | Prometheus text bytes | 155,839 | 136,851 | -12.2% | +3.6% |
-| | Prometheus text bytes, gzip | 12,737 | 11,449 | -10.1% | -5.7% |
-| topology_mc | OTLP bytes, raw | 207,503 | 113,671 | -45.2% | -42.5% |
-| | OTLP bytes, gzip | 14,036 | 11,676 | -16.8% | -15.6% |
-| | Scopes | 170 | 53 | -68.8% | -68.8% |
-| | Distinct series (whole run) | 460 | 456 | -0.9% | -0.9% |
-| | Scope attribute bytes | 38,422 | 8,896 | -76.8% | -67.2% |
-| | Data point attribute bytes | 4,917 | 6,814 | +38.6% | +38.6% |
-| | Prometheus text bytes | 289,748 | 243,167 | -16.1% | +0.9% |
-| | Prometheus text bytes, gzip | 19,171 | 15,837 | -17.4% | -10.9% |
-| topic | OTLP bytes, raw | 120,944 | 89,213 | -26.2% | -25.0% |
-| | OTLP bytes, gzip | 14,161 | 9,474 | -33.1% | -32.6% |
-| | Scopes | 76 | 25 | -67.1% | -67.1% |
-| | Distinct series (whole run) | 328 | 328 | 0.0% | 0.0% |
-| | Scope attribute bytes | 15,338 | 4,204 | -72.6% | -61.5% |
-| | Data point attribute bytes | 1,532 | 2,322 | +51.6% | +51.6% |
-| | Prometheus text bytes | 156,111 | 163,246 | +4.6% | +24.6% |
-| | Prometheus text bytes, gzip | 12,073 | 11,823 | -2.1% | +4.2% |
+| topology | OTLP bytes, raw | 105,747 | 61,255 | -42.1% | -45.0% |
+|  | OTLP bytes, gzip | 10,845 | 9,718 | -10.4% | -12.9% |
+|  | Scopes | 86 | 27 | -68.6% | -68.6% |
+|  | Distinct series (whole run) | 239 | 237 | -0.8% | -0.8% |
+|  | Scope attribute bytes | 19,211 | 6,055 | -68.5% | -76.8% |
+|  | Data point attribute bytes | 2,619 | 3,527 | +34.7% | +34.7% |
+|  | Prometheus text bytes | 155,839 | 160,453 | +3.0% | -12.2% |
+|  | Prometheus text bytes, gzip | 12,737 | 12,684 | -0.4% | -10.1% |
+| topology_mc | OTLP bytes, raw | 207,503 | 120,980 | -41.7% | -45.2% |
+|  | OTLP bytes, gzip | 14,036 | 12,262 | -12.6% | -16.8% |
+|  | Scopes | 170 | 53 | -68.8% | -68.8% |
+|  | Distinct series (whole run) | 460 | 456 | -0.9% | -0.9% |
+|  | Scope attribute bytes | 38,422 | 12,110 | -68.5% | -76.8% |
+|  | Data point attribute bytes | 4,917 | 6,814 | +38.6% | +38.6% |
+|  | Prometheus text bytes | 289,748 | 290,314 | +0.2% | -16.1% |
+|  | Prometheus text bytes, gzip | 19,171 | 18,024 | -6.0% | -17.4% |
+| topic | OTLP bytes, raw | 120,944 | 91,632 | -24.2% | -26.2% |
+|  | OTLP bytes, gzip | 14,161 | 9,690 | -31.6% | -33.1% |
+|  | Scopes | 76 | 25 | -67.1% | -67.1% |
+|  | Distinct series (whole run) | 328 | 328 | 0.0% | 0.0% |
+|  | Scope attribute bytes | 15,338 | 5,466 | -64.4% | -72.6% |
+|  | Data point attribute bytes | 1,532 | 2,322 | +51.6% | +51.6% |
+|  | Prometheus text bytes | 156,111 | 180,156 | +15.4% | +4.6% |
+|  | Prometheus text bytes, gzip | 12,073 | 12,532 | +3.8% | -2.1% |
 
-The table above has descriptive attributes off the scope (commit
-`1b623300d`). Commit `8221c659d` projects every attribute onto scopes, as the
-RFC now specifies; its cost is in
+Adopted: every attribute on the scope. The 2-6 point OTLP cost is accepted to
+keep the entity framework free of per-attribute placement tags; Prometheus is a
+secondary concern. Details in
 [All attributes on scope](#all-attributes-on-scope).
 
 ### All attributes on scope
@@ -460,11 +464,12 @@ Verification:
   info metrics.
 
   Related to the RFC's telescoping future possibility.
-- **Descriptive attributes on scope.** Putting every attribute on the scope
-  costs 3-6% raw OTLP, 2-5% gzip, and 10-19% Prometheus text, with no change in
-  series (see [All attributes on scope](#all-attributes-on-scope)). It keeps
-  existing uses working, for example View selectors on `flow.purpose`. Most of
-  the Prometheus cost is `node.urn` and `node.kind`.
+- **Descriptive attributes on scope (adopted).** Putting every attribute on
+  the scope costs 2-3.5 points of raw OTLP and 1.5-4 points of gzip against
+  main, and 11-16 points of Prometheus text, with no change in series (see
+  [All attributes on scope](#all-attributes-on-scope)). It removes the
+  `#[scope]`/`#[metadata]` tags and keeps existing uses working, for example
+  View selectors on `flow.purpose`.
 - **`flow` is a missing entity type** in the RFC table. It needs to be
   `part_of` the pipeline instance and to carry `node.id` on `flow.dropped`.
 - **Control channels.** They are `connected_to` their node, with no source.
