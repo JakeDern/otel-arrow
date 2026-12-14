@@ -1655,9 +1655,7 @@ mod tests {
 /// ```ignore
 /// #[entity(type = "node")]
 /// struct Node {
-///     #[scope]
 ///     id: Cow<'static, str>,
-///     #[metadata]
 ///     urn: Cow<'static, str>,
 ///     #[part_of]
 ///     pipeline_instance: EntityKey,
@@ -1669,11 +1667,11 @@ mod tests {
 /// signals of every entity they contain), and the optional flag `resource` for
 /// entities carried on the signal resource instead of scopes.
 ///
-/// Field tags: `#[scope]` and `#[metadata]` mark attributes (the tags only
-/// determine how the attribute maps onto OTel signals); `#[part_of]`,
-/// `#[runs_on]`, and `#[member_of]` mark relationships holding exactly one
-/// `EntityKey`; `#[connected_to]` may hold an `EntityKey`, an
-/// `Option<EntityKey>`, or a `Vec<EntityKey>`.
+/// Fields: an untagged field is an attribute, and every attribute is projected
+/// onto the scope of the entity's signals; `#[part_of]`, `#[runs_on]`, and
+/// `#[member_of]` mark relationships holding exactly one `EntityKey`;
+/// `#[connected_to]` may hold an `EntityKey`, an `Option<EntityKey>`, or a
+/// `Vec<EntityKey>`.
 #[proc_macro_attribute]
 pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
     match expand_entity(proc_macro2::TokenStream::from(attr), item.into()) {
@@ -1731,18 +1729,11 @@ fn expand_entity(
     };
     for field in named.named.iter_mut() {
         let ident = field.ident.clone().expect("named field");
-        let mut tag: Option<proc_macro2::TokenStream> = None;
         let mut relationship: Option<(proc_macro2::TokenStream, bool)> = None;
         let mut brief = String::new();
         field.attrs.retain(|a| {
             let path = a.path();
-            if path.is_ident("scope") {
-                tag = Some(quote!(#root::entity::AttributeTag::Scope));
-                false
-            } else if path.is_ident("metadata") {
-                tag = Some(quote!(#root::entity::AttributeTag::Metadata));
-                false
-            } else if path.is_ident("part_of") {
+            if path.is_ident("part_of") {
                 relationship = Some((quote!(#kind_path::PartOf), false));
                 false
             } else if path.is_ident("runs_on") {
@@ -1808,13 +1799,6 @@ fn expand_entity(
             continue;
         }
 
-        let Some(tag) = tag else {
-            return Err(syn::Error::new(
-                ident.span(),
-                "entity fields must be tagged #[scope], #[metadata], #[part_of], #[runs_on], \
-                 #[member_of], or #[connected_to]",
-            ));
-        };
         let (value_type, value) = match ty_name.as_str() {
             "String" => (
                 quote!(#value_type_path::String),
@@ -1849,7 +1833,6 @@ fn expand_entity(
         fields_desc.push(quote! {
             #root::entity::EntityAttributeField {
                 key: #key,
-                tag: #tag,
                 r#type: #value_type,
                 brief: #brief,
             }

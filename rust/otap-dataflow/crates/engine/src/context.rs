@@ -858,7 +858,6 @@ impl PipelineContext {
     fn register_detached_pipeline_entity(&self) -> EntityKey {
         #[otel_arrow_dfe_telemetry_macros::entity(type = "pipeline_instance")]
         struct DetachedPipelineInstance {
-            #[scope]
             deployment_generation: u64,
             #[part_of]
             pipeline: EntityKey,

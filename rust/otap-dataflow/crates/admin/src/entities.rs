@@ -116,9 +116,7 @@ mod tests {
 
     #[entity(type = "node")]
     struct Node {
-        #[scope]
         id: Cow<'static, str>,
-        #[metadata]
         urn: Cow<'static, str>,
         #[part_of]
         pipeline_instance: EntityKey,
@@ -126,7 +124,6 @@ mod tests {
 
     #[entity(type = "port")]
     struct Port {
-        #[scope]
         id: Cow<'static, str>,
         #[part_of]
         node: EntityKey,

@@ -24,13 +24,11 @@ use std::borrow::Cow;
 
 #[entity(type = "core")]
 struct Core {
-    #[scope]
     id: u64,
 }
 
 #[entity(type = "pipeline_instance", scope_uid)]
 struct PipelineInstance {
-    #[metadata]
     deployment_generation: u64,
     #[part_of]
     engine: EntityKey,
@@ -40,7 +38,6 @@ struct PipelineInstance {
 
 #[entity(type = "node")]
 struct Node {
-    #[scope]
     id: Cow<'static, str>,
     #[part_of]
     pipeline_instance: EntityKey,
@@ -130,8 +127,16 @@ fn metric_sets_of_a_typed_entity_share_one_scope() {
     assert_eq!(instrumentation_scope.name, "node");
     let scope_attrs = string_attrs(&instrumentation_scope.attributes);
     let keys: Vec<&str> = scope_attrs.iter().map(|(k, _)| k.as_str()).collect();
-    assert_eq!(keys, ["pipeline_instance.uid", "core.id", "node.id"]);
-    assert_eq!(scope_attrs[1].1, "3");
+    assert_eq!(
+        keys,
+        [
+            "pipeline_instance.uid",
+            "pipeline_instance.deployment_generation",
+            "core.id",
+            "node.id"
+        ]
+    );
+    assert_eq!(scope_attrs[2].1, "3");
     assert_eq!(
         scope_attrs[0].1,
         registry.entity_uid(instance).unwrap().to_string()

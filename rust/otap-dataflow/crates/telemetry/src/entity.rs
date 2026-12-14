@@ -27,12 +27,6 @@ use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
-/// Environment variable that, when set to `1` or `true`, projects `metadata`
-/// attributes onto scopes in addition to `scope` attributes. Placement of
-/// metadata on signals is an open question in RFC 0012; the switch exists so
-/// both placements can be measured.
-pub const PROJECT_METADATA_ENV: &str = "OTAP_DFE_ENTITY_METADATA_ON_SCOPE";
-
 /// A registry-assigned unique entity identifier (UUID v7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Uid(uuid::Uuid);
@@ -90,22 +84,12 @@ impl RelationshipKind {
     }
 }
 
-/// How an entity attribute maps onto OpenTelemetry signals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttributeTag {
-    /// Placed on the scope of the entity and of every entity it contains.
-    Scope,
-    /// Descriptive; tracked on the entity but not projected onto signals by default.
-    Metadata,
-}
-
-/// A declared entity attribute.
+/// A declared entity attribute. Every attribute is projected onto the scope
+/// of the entity and of every entity it contains.
 #[derive(Debug)]
 pub struct EntityAttributeField {
     /// Attribute key, without the entity type prefix.
     pub key: &'static str,
-    /// Signal mapping tag.
-    pub tag: AttributeTag,
     /// Attribute value type.
     pub r#type: AttributeValueType,
     /// Short description.
@@ -157,18 +141,13 @@ pub struct EntityAttributeSet {
 pub struct EntityRegistry {
     entities: SlotMap<EntityKey, EntityEntry>,
     entities_by_signature: HashMap<EntityAttributeSet, EntityKey>,
-    project_metadata: bool,
 }
 
 impl Default for EntityRegistry {
     fn default() -> Self {
-        let project_metadata = std::env::var(PROJECT_METADATA_ENV)
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
         Self {
             entities: SlotMap::with_key(),
             entities_by_signature: HashMap::new(),
-            project_metadata,
         }
     }
 }
@@ -429,13 +408,7 @@ impl EntityRegistry {
                 ));
             }
             for (field, value) in descriptor.attributes.iter().zip(values.iter()) {
-                let projected = match field.tag {
-                    AttributeTag::Scope => true,
-                    AttributeTag::Metadata => self.project_metadata,
-                };
-                if projected {
-                    own_scope.push((intern_key(descriptor.entity_type, field.key), value.clone()));
-                }
+                own_scope.push((intern_key(descriptor.entity_type, field.key), value.clone()));
             }
         }
 
@@ -815,13 +788,11 @@ mod typed_tests {
 
     #[entity(type = "numa_node")]
     struct NumaNode {
-        #[scope]
         id: u64,
     }
 
     #[entity(type = "core")]
     struct Core {
-        #[scope]
         id: u64,
         #[part_of]
         numa_node: EntityKey,
@@ -829,7 +800,6 @@ mod typed_tests {
 
     #[entity(type = "pipeline", scope_uid)]
     struct Pipeline {
-        #[scope]
         id: Cow<'static, str>,
         #[part_of]
         engine: EntityKey,
@@ -837,7 +807,6 @@ mod typed_tests {
 
     #[entity(type = "pipeline_instance")]
     struct PipelineInstance {
-        #[scope]
         deployment_generation: u64,
         #[part_of]
         pipeline: EntityKey,
@@ -847,9 +816,7 @@ mod typed_tests {
 
     #[entity(type = "node")]
     struct Node {
-        #[scope]
         id: Cow<'static, str>,
-        #[metadata]
         urn: Cow<'static, str>,
         #[part_of]
         pipeline_instance: EntityKey,
@@ -892,14 +859,13 @@ mod typed_tests {
 
     /// Scenario: a node is registered under a pipeline instance that runs on a core.
     /// Guarantees: the scope is the part_of chain (uids of scope_uid entities,
-    /// prefixed scope attributes, no metadata, nothing from the resource-level
+    /// prefixed attributes including descriptive ones, nothing from the resource-level
     /// engine), with the scope of the instance's runs_on target (numa_node.id,
     /// core.id) placed right after the instance's own scope attributes and
     /// inherited by the node.
     #[test]
     fn projects_part_of_chain_and_runs_on_onto_scope() {
         let mut registry = EntityRegistry::default();
-        registry.project_metadata = false;
         let (_, _, pipeline, instance) = chain(&mut registry);
         let node = registry.register_typed(
             &Node {
@@ -921,7 +887,8 @@ mod typed_tests {
                 "pipeline_instance.deployment_generation",
                 "numa_node.id",
                 "core.id",
-                "node.id"
+                "node.id",
+                "node.urn"
             ]
         );
         assert_eq!(scope[0].1, registry.uid(pipeline).unwrap().to_string());
@@ -929,6 +896,7 @@ mod typed_tests {
         assert_eq!(scope[3].1, "1");
         assert_eq!(scope[4].1, "3");
         assert_eq!(scope[5].1, "batch");
+        assert_eq!(scope[6].1, "urn:test");
         assert_eq!(registry.get(node).unwrap().entity_type(), Some("node"));
     }
 
@@ -939,7 +907,6 @@ mod typed_tests {
     #[test]
     fn only_scope_uid_entities_contribute_a_uid() {
         let mut registry = EntityRegistry::default();
-        registry.project_metadata = false;
         let (_, _, pipeline, instance) = chain(&mut registry);
 
         let pipeline_scope = scope_map(&registry, pipeline);

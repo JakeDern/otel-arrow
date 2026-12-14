@@ -4,8 +4,9 @@
 //! DFE entity types (RFC 0012).
 //!
 //! Each type declares whether its uid is placed on scopes (`scope_uid`), its
-//! attributes (tagged `scope` or `metadata`), and its relationships. Signals derive their scope and data point
-//! attributes from these declarations; see `otel_arrow_dfe_telemetry::entity`.
+//! attributes (all projected onto scopes), and its relationships. Signals
+//! derive their scope and data point attributes from these declarations; see
+//! `otel_arrow_dfe_telemetry::entity`.
 //! The engine entity itself is declared in the telemetry crate
 //! (`otel_arrow_dfe_telemetry::registry::EngineEntity`) because its uid is
 //! fixed when the registry is created.
@@ -20,7 +21,6 @@ use std::borrow::Cow;
 #[derive(Debug, Clone)]
 pub struct NumaNode {
     /// NUMA node identifier.
-    #[scope]
     pub id: u64,
 }
 
@@ -29,7 +29,6 @@ pub struct NumaNode {
 #[derive(Debug, Clone)]
 pub struct Core {
     /// Core identifier.
-    #[scope]
     pub id: u64,
     /// NUMA node containing the core.
     #[part_of]
@@ -41,7 +40,6 @@ pub struct Core {
 #[derive(Debug, Clone)]
 pub struct PipelineGroup {
     /// Pipeline group identifier.
-    #[scope]
     pub id: Cow<'static, str>,
     /// The engine.
     #[part_of]
@@ -53,7 +51,6 @@ pub struct PipelineGroup {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     /// Pipeline identifier.
-    #[scope]
     pub id: Cow<'static, str>,
     /// Containing pipeline group.
     #[part_of]
@@ -70,7 +67,6 @@ pub struct Pipeline {
 #[derive(Debug, Clone)]
 pub struct PipelineInstance {
     /// Deployment generation of this instance.
-    #[scope]
     pub deployment_generation: u64,
     /// The logical pipeline.
     #[part_of]
@@ -85,13 +81,10 @@ pub struct PipelineInstance {
 #[derive(Debug, Clone)]
 pub struct Node {
     /// Node identifier.
-    #[scope]
     pub id: Cow<'static, str>,
     /// Node plugin URN.
-    #[metadata]
     pub urn: Cow<'static, str>,
     /// Node kind (`receiver`, `processor`, or `exporter`).
-    #[metadata]
     pub kind: Cow<'static, str>,
     /// Containing pipeline instance.
     #[part_of]
@@ -103,7 +96,6 @@ pub struct Node {
 #[derive(Debug, Clone)]
 pub struct Port {
     /// Port name.
-    #[scope]
     pub id: Cow<'static, str>,
     /// Owning node.
     #[part_of]
@@ -115,19 +107,14 @@ pub struct Port {
 #[derive(Debug, Clone)]
 pub struct Channel {
     /// Channel identifier.
-    #[scope]
     pub id: Cow<'static, str>,
     /// Payload kind (`pdata` or `control`).
-    #[metadata]
     pub kind: ChannelKind,
     /// Concurrency mode (`local` or `shared`).
-    #[metadata]
     pub mode: ChannelMode,
     /// Channel type (`mpsc` or `mpmc`).
-    #[metadata]
     pub r#type: ChannelType,
     /// Implementation (`internal`, `tokio`, or `flume`).
-    #[metadata]
     pub r#impl: ChannelImplementation,
     /// Containing pipeline instance.
     #[part_of]
@@ -142,7 +129,6 @@ pub struct Channel {
 #[derive(Debug, Clone)]
 pub struct PipelineExtension {
     /// Extension identifier.
-    #[scope]
     pub id: Cow<'static, str>,
     /// Containing pipeline instance.
     #[part_of]
@@ -154,7 +140,6 @@ pub struct PipelineExtension {
 #[derive(Debug, Clone)]
 pub struct ControllerExtension {
     /// Extension identifier.
-    #[scope]
     pub id: Cow<'static, str>,
     /// The engine.
     #[part_of]
@@ -169,16 +154,12 @@ pub struct ControllerExtension {
 #[derive(Debug, Clone)]
 pub struct Flow {
     /// Flow identifier.
-    #[scope]
     pub id: Cow<'static, str>,
     /// First node of the flow.
-    #[metadata]
     pub start_node: Cow<'static, str>,
     /// Last node of the flow.
-    #[metadata]
     pub end_node: Cow<'static, str>,
     /// Declared purpose.
-    #[metadata]
     pub purpose: Cow<'static, str>,
     /// Containing pipeline instance.
     #[part_of]

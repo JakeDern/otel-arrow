@@ -1831,9 +1831,9 @@ mod tests {
     }
 
     #[test]
-    fn flow_entity_keeps_purpose_as_metadata() {
-        // `flow.purpose` is descriptive: it is tracked on the flow entity and
-        // listed by the entity API, but it is not a scope attribute.
+    fn flow_entity_projects_purpose_onto_scope() {
+        // Every entity attribute, including the descriptive `flow.purpose`, is
+        // a scope attribute and is listed by the entity API.
         let (ctx, _) = test_pipeline_ctx();
         let registry = ctx.metrics_registry();
         let key = registry.register_typed_entity(
@@ -1854,7 +1854,7 @@ mod tests {
             })
             .expect("flow entity registered");
         assert!(scope_keys.contains(&"flow.id".to_owned()));
-        assert!(!scope_keys.contains(&"flow.purpose".to_owned()));
+        assert!(scope_keys.contains(&"flow.purpose".to_owned()));
         let mut purpose = None;
         registry.visit_entity_views(|view| {
             if view.entity_type == "flow" {
