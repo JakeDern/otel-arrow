@@ -27,6 +27,7 @@ Branch: `rfc-entity-reporting-poc/entity-model` (off `rfc-entity-reporting-3`).
 | `e2e167468` | `runs_on` projects the target's scope chain; `numa_node.id` on scope (restores parity with main) |
 | `fde5fe1ac` | Opt-in uid placement experiments (nearest uid, no instance uid) |
 | `1b623300d` | `lifetime` replaced by an explicit `scope_uid` flag; only `pipeline.uid` on scopes; experiment switches removed |
+| `8221c659d` | `#[scope]`/`#[metadata]` tags removed; every entity attribute is projected onto scopes (RFC rule under measurement) |
 
 ## Summary
 
@@ -47,8 +48,9 @@ Branch: `rfc-entity-reporting-poc/entity-model` (off `rfc-entity-reporting-3`).
    - Prometheus text exposition is 12-16% smaller on topology and 5% larger
      on topic (4 small pipelines). Only `pipeline.uid` is on scopes; with the
      uid of every pipeline group, pipeline, and instance it was up to 25%
-     larger (see [Uid placement](#uid-placement)). Placing metadata on
-     scopes makes it much larger.
+     larger (see [Uid placement](#uid-placement)). Placing every attribute,
+     including descriptive ones, on scopes makes it 10-19% larger still (see
+     [All attributes on scope](#all-attributes-on-scope)).
 3. **More stable for consumers.** The UI no longer infers structure from
    metric scope names and attribute aliases. Pipelines, cores, nodes, ports,
    channels, and edges come from typed relationships, and metrics join by
@@ -106,9 +108,46 @@ Method:
 | | Prometheus text bytes | 156,111 | 163,246 | +4.6% | +24.6% |
 | | Prometheus text bytes, gzip | 12,073 | 11,823 | -2.1% | +4.2% |
 
-Projecting `metadata` attributes onto scopes as well
-(`OTAP_DFE_ENTITY_METADATA_ON_SCOPE=1`) was measured with all uids: it adds
-3-4 points of raw OTLP and 24-27 points of Prometheus text.
+The table above has descriptive attributes off the scope (commit
+`1b623300d`). Commit `8221c659d` projects every attribute onto scopes, as the
+RFC now specifies; its cost is in
+[All attributes on scope](#all-attributes-on-scope).
+
+### All attributes on scope
+
+The RFC drops the `#[scope]`/`#[metadata]` tags: every entity attribute goes on
+the scope. Measured on commit `8221c659d` (3 runs per workload, median),
+against the same POC with descriptive attributes off the scope (`1b623300d`)
+and against main:
+
+| Workload | OTLP raw | OTLP gzip | Scope attr bytes | Prometheus | Prometheus gzip |
+| --- | --- | --- | --- | --- | --- |
+| topology | 61,255 (+5.3%; -42.1% vs main) | 9,718 (+2.9%; -10.4%) | 6,055 (+36.1%) | 160,453 (+17.2%; +3.0%) | +10.8%; -0.4% |
+| topology_mc | 120,980 (+6.4%; -41.7%) | 12,262 (+5.0%; -12.6%) | 12,110 (+36.1%) | 290,314 (+19.4%; +0.2%) | +13.8%; -6.0% |
+| topic | 91,632 (+2.7%; -24.2%) | 9,690 (+2.3%; -31.6%) | 5,466 (+30.0%) | 180,156 (+10.4%; +15.4%) | +6.0%; +3.8% |
+
+Series and scopes are unchanged: the attributes are fixed per entity, so they
+add no cardinality. No port has its own metrics, so nothing is inherited onto
+port scopes; the cost is on node, channel, and flow scopes only.
+
+Per key, one `topology` export (OTLP key+value bytes, once per scope) and the
+Prometheus text (label bytes, on every sample of the entity):
+
+| Key | OTLP | Prometheus |
+| --- | --- | --- |
+| `node.urn` | +319 | +8,490 |
+| `node.kind` | +158 | +5,267 |
+| `channel.impl` | +300 | +2,275 |
+| `channel.kind` | +273 | +2,152 |
+| `channel.mode` | +255 | +2,080 |
+| `channel.type` | +240 | +2,015 |
+| `flow.start_node`, `flow.end_node`, `flow.purpose` | +62 | +1,284 |
+| Total | +1,607 | +23,563 |
+
+In OTLP the cost is modest because each attribute is sent once per entity. In
+Prometheus every attribute is repeated as a label on every sample, so
+`node.urn` and `node.kind` alone are 60% of the increase. On `topology` and
+`topic`, the Prometheus text becomes larger than main.
 
 **Where the savings come from.**
 
@@ -199,14 +238,12 @@ workload against the baseline gives:
 | `node.port` | `port.id` | Data point (channel endpoint registration attribute) |
 | `flow.node.decision` | `node.id` | Data point on `flow.dropped` |
 | `topic`, `protocol`, `signal`, `outcome`, ... | Same | Data point |
-| `node.urn`, `channel.kind/mode/type/impl`, `flow.purpose` | Same | Entity metadata |
-| `node.type`, `flow.node.start/end` | `node.kind`, `flow.start_node/end_node` | Entity metadata |
+| `node.urn`, `channel.kind/mode/type/impl`, `flow.purpose` | Same | Entity attribute; scope since `8221c659d` |
+| `node.type`, `flow.node.start/end` | `node.kind`, `flow.start_node/end_node` | Entity attribute; scope since `8221c659d` |
 | - | `pipeline.uid` | Scope (new) |
 
-Entity metadata is in `/api/v1/entities`, and on the scope only with
-`OTAP_DFE_ENTITY_METADATA_ON_SCOPE=1`. No placement or identifying dimension
-is lost. Descriptive attributes are off signals by default; where to place
-them is the RFC's open question.
+All entity attributes are in `/api/v1/entities`, and since `8221c659d` on the
+scope too. No placement or identifying dimension is lost.
 
 ### Uid placement
 
@@ -423,10 +460,11 @@ Verification:
   info metrics.
 
   Related to the RFC's telescoping future possibility.
-- **Metadata placement.** Projecting metadata onto scopes costs 3-4 points of
-  raw OTLP and 24-27 points of Prometheus text. Removing it from scopes
-  breaks some existing uses, for example View selectors on `flow.purpose`. This
-  supports keeping metadata off signals by default (the RFC's open question).
+- **Descriptive attributes on scope.** Putting every attribute on the scope
+  costs 3-6% raw OTLP, 2-5% gzip, and 10-19% Prometheus text, with no change in
+  series (see [All attributes on scope](#all-attributes-on-scope)). It keeps
+  existing uses working, for example View selectors on `flow.purpose`. Most of
+  the Prometheus cost is `node.urn` and `node.kind`.
 - **`flow` is a missing entity type** in the RFC table. It needs to be
   `part_of` the pipeline instance and to carry `node.id` on `flow.dropped`.
 - **Control channels.** They are `connected_to` their node, with no source.
