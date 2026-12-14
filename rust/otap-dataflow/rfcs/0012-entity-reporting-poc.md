@@ -24,6 +24,7 @@ Branch: `rfc-entity-reporting-poc/entity-model` (off `rfc-entity-reporting-3`).
 | `a627d9587` | rustfmt only |
 | `4154d402d` | `runs_on`/`member_of` projected onto scope instead of data points |
 | `e2e167468` | `runs_on` projects the target's scope chain; `numa_node.id` on scope (restores parity with main) |
+| `fde5fe1ac` | Opt-in uid placement experiments (nearest uid, no instance uid) |
 
 ## Summary
 
@@ -187,6 +188,77 @@ Entity metadata is in `/api/v1/entities`, and on the scope only with
 is lost. Descriptive attributes are off signals by default; where to place
 them is the RFC's open question.
 
+### Uid placement experiments
+
+By default the scope carries the uid of every ephemeral entity in the
+containment chain. On a node scope that is `pipeline_group.uid`,
+`pipeline.uid`, and `pipeline_instance.uid`, and these uids are 36-40% of the
+Prometheus text. Two opt-in variants were measured (commit `fde5fe1ac`):
+
+- **Nearest uid** (`OTAP_DFE_ENTITY_UID_SCOPE=nearest`). The scope keeps only
+  the uid of the nearest ephemeral entity in the chain, plus every name and
+  the placement. A node scope is `pipeline_group.id, pipeline.id,
+  pipeline_instance.uid, numa_node.id, core.id, node.id`. Uids are globally
+  unique, so the one uid still identifies the whole chain.
+- **No instance uid** (also `OTAP_DFE_ENTITY_INSTANCE_UID=0`). On signals,
+  `pipeline_instance` is identified by `pipeline_instance.deployment_generation`
+  (on the scope) and its placement. The nearest uid becomes `pipeline.uid`. The
+  entity still has its uid in `/api/v1/entities`.
+
+Change versus the current POC (all uids), median of 3 runs:
+
+| Workload | Measure | All uids | Nearest uid | No instance uid |
+| --- | --- | ---: | ---: | ---: |
+| topology | OTLP bytes, raw | 60,829 | -7.1% | -4.1% |
+| | OTLP bytes, gzip | 9,489 | -1.4% | -0.5% |
+| | Prometheus text bytes | 161,451 | -23.4% | -15.2% |
+| | Prometheus text bytes, gzip | 12,006 | -8.6% | -5.0% |
+| | Uid share of Prometheus text | 36.1% | 16.6% | 13.1% |
+| topology_mc | OTLP bytes, raw | 119,272 | -6.4% | -5.0% |
+| | OTLP bytes, gzip | 11,846 | -0.4% | -0.4% |
+| | Prometheus text bytes | 292,377 | -25.8% | -16.8% |
+| | Prometheus text bytes, gzip | 17,085 | -11.6% | -7.2% |
+| | Uid share of Prometheus text | 39.8% | 18.9% | 14.8% |
+| topic | OTLP bytes, raw | 90,648 | -2.6% | -1.6% |
+| | OTLP bytes, gzip | 9,548 | -1.1% | -0.2% |
+| | Prometheus text bytes | 194,558 | -24.7% | -16.1% |
+| | Prometheus text bytes, gzip | 12,586 | -10.2% | -6.3% |
+| | Uid share of Prometheus text | 38.1% | 17.9% | 14.0% |
+
+Versus the baseline (main), nearest uid makes Prometheus text 21% smaller on
+topology, 25% smaller on topology_mc, and 6% smaller on topic. OTLP is
+-46.5%, -46.2%, and -27.0% raw. Scopes and whole-run series are identical in
+all three variants.
+
+**Nearest uid is strictly smaller and keeps full identity.** Each scope
+carries exactly one uid, and nothing is lost: the uid of a pipeline or group
+is on its own scope and in `/api/v1/entities`.
+
+**No instance uid is larger than nearest uid.** It still has one uid per
+scope (`pipeline.uid` instead of `pipeline_instance.uid`), and it adds
+`pipeline_instance.deployment_generation`, which has a long key
+(`otel_scope_pipeline_instance_deployment_generation` in Prometheus). The
+uid share drops further, but the total grows. Its byte savings over all uids
+come entirely from trimming the other chain uids, not from removing the
+instance uid.
+
+**The generation does not identify an instance strictly.**
+- Only create and replace rollouts bump `deployment_generation`
+  (`controller/src/live_control/planning.rs`, rollout planning).
+- Resize keeps the committed generation: instances on cores that are added
+  start in it, and instances on cores that are removed are drained.
+- Runtime recovery relaunches a failed instance in its serving generation on
+  the same core (`controller/src/live_control/runtime.rs`).
+
+So (pipeline, generation, core) is unique only among instances alive at the
+same time. During a replace, old and new instances share a core but differ
+in generation. Without the uid, a resize down then up, or a crash restart,
+continues the previous instance's series, and consumers see a counter reset
+(as for a process restart). With the uid, each re-created instance gets new
+series. That is stricter, but it adds series churn on every resize and
+restart. The harness has no resizes or restarts, so it does not measure this
+churn.
+
 ## Redundancies and inconsistencies eliminated
 
 - Per-endpoint channel entities (`node.channel.attrs`, plus custom variants):
@@ -302,11 +374,13 @@ Verification:
   should say relationships that project onto signals are fixed for the
   entity's lifetime, rather than all relationships.
 - **The ephemeral uid cost is format dependent.** It is small in OTLP (once
-  per scope) and large in Prometheus (on every sample). Consider:
-  - making uid placement configurable;
+  per scope) and large in Prometheus (on every sample). Keeping only the
+  nearest ephemeral uid on each scope cuts Prometheus text by 23-26% with no
+  loss of identity (see [Uid placement experiments](#uid-placement-experiments)).
+  Dropping the pipeline instance uid saves less than that and weakens
+  identity. Other options:
   - giving `pipeline_group` a stable lifetime;
-  - or, for Prometheus, putting uids only on `target_info`-style info
-    metrics.
+  - for Prometheus, putting uids only on `target_info`-style info metrics.
 
   Related to the RFC's telescoping future possibility.
 - **Metadata placement.** Projecting metadata onto scopes costs 3-4 points of
