@@ -5,10 +5,9 @@
 //! architecture in the main [README.md](../README.md) file of this crate.
 
 use crate::attributes::AttributeSetHandler;
-use crate::descriptor::MetricsDescriptor;
 use crate::attributes::AttributeValue;
+use crate::descriptor::MetricsDescriptor;
 use crate::entity::{Entity, EntityRegistry, EntityView, RegisterOutcome, Uid};
-use std::collections::BTreeMap;
 use crate::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricExportBatch, MetricExportCheckpoint,
     MetricSet, MetricSetHandler, MetricSetRegistry, MetricSetUnregister, MetricValue,
@@ -19,6 +18,7 @@ use crate::reporter::MetricsFlushHandle;
 use crate::semconv::SemConvRegistry;
 use parking_lot::Mutex;
 use slotmap::new_key_type;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -170,11 +170,11 @@ impl TelemetryRegistryHandle {
         if let Some(key) = *engine {
             return key;
         }
-        let key =
-            self.registry
-                .lock()
-                .entities
-                .register_typed(&EngineEntity {}, None, Some(self.engine_uid));
+        let key = self.registry.lock().entities.register_typed(
+            &EngineEntity {},
+            None,
+            Some(self.engine_uid),
+        );
         *engine = Some(key);
         key
     }
@@ -318,9 +318,9 @@ impl TelemetryRegistryHandle {
     }
 
     /// Builds the data point attributes fixed at registration of a metric set on
-    /// a typed entity: the entity's projected data point attributes (from
-    /// `runs_on`/`member_of`), then registrar-level attributes, then the metric
-    /// set's own registration attributes.
+    /// a typed entity: registrar-level attributes, then the metric set's own
+    /// registration attributes. Relationship projections (`part_of`, `runs_on`,
+    /// `member_of`) are all on the entity's scope, not here.
     ///
     /// Panics in debug builds when a key collides with a scope attribute of the
     /// entity or with another data point attribute key.
@@ -332,15 +332,7 @@ impl TelemetryRegistryHandle {
         measurement_keys: &[&'static str],
     ) -> Vec<(String, String)> {
         let registry = self.registry.lock();
-        let projected = registry.entities.data_point_attributes(entity_key);
-        let mut out = Vec::with_capacity(
-            projected.as_ref().map_or(0, |p| p.len()) + extra.len() + registration_attributes.len(),
-        );
-        if let Some(projected) = projected {
-            for (key, value) in projected.iter() {
-                out.push(((*key).to_owned(), value.to_string_value()));
-            }
-        }
+        let mut out = Vec::with_capacity(extra.len() + registration_attributes.len());
         out.extend(extra.iter().cloned());
         out.extend(registration_attributes);
 
@@ -350,7 +342,11 @@ impl TelemetryRegistryHandle {
         {
             let scope_keys: Vec<&str> = scope.descriptor().fields.iter().map(|f| f.key).collect();
             let mut seen: Vec<&str> = Vec::with_capacity(out.len() + measurement_keys.len());
-            for key in out.iter().map(|(k, _)| k.as_str()).chain(measurement_keys.iter().copied()) {
+            for key in out
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .chain(measurement_keys.iter().copied())
+            {
                 assert!(
                     !scope_keys.contains(&key),
                     "data point attribute `{key}` collides with a scope attribute of the entity"

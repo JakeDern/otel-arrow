@@ -10,8 +10,8 @@
 //!   tagged `scope` or `metadata`, and typed relationships to other entities.
 //!   Every registration creates a distinct entity; typed entities are never
 //!   deduplicated or looked up by attribute values. The scope attributes (from
-//!   the `part_of` chain) and the data point attributes (from `runs_on` and
-//!   `member_of`) are computed once at registration, since relationships that
+//!   the `part_of` chain, plus the targets of `runs_on` and `member_of` along
+//!   that chain) are computed once at registration, since relationships that
 //!   project onto signals never change.
 //! - Attribute-set entities, registered with [`EntityRegistry::register`]. These
 //!   are identified and deduplicated by their attribute values. They remain for
@@ -72,9 +72,9 @@ pub enum Lifetime {
 pub enum RelationshipKind {
     /// The source is contained by the target. Projected onto scope attributes.
     PartOf,
-    /// The source is placed on the target resource. Projected onto data point attributes.
+    /// The source is placed on the target resource. Projected onto scope attributes.
     RunsOn,
-    /// The source is a member of the target group. Projected onto data point attributes.
+    /// The source is a member of the target group. Projected onto scope attributes.
     MemberOf,
     /// Data flows from the source to the target. Never projected.
     ConnectedTo,
@@ -92,9 +92,10 @@ impl RelationshipKind {
         }
     }
 
-    /// Whether the relationship projects the target onto data point attributes.
+    /// Whether the relationship projects the target's scope attributes onto
+    /// the scope of the source (other than through containment).
     #[must_use]
-    pub const fn projects_onto_data_points(self) -> bool {
+    pub const fn projects_target_onto_scope(self) -> bool {
         matches!(self, Self::RunsOn | Self::MemberOf)
     }
 }
@@ -188,8 +189,6 @@ struct TypedEntity {
     /// This entity's own contribution to scopes (uid if ephemeral, prefixed
     /// scope attributes). Used when another entity `runs_on` this one.
     own_scope: Vec<(&'static str, AttributeValue)>,
-    /// Data point attributes projected onto every metric of the entity.
-    data_point_attributes: Arc<[(&'static str, AttributeValue)]>,
 }
 
 #[derive(Clone, Copy)]
@@ -275,7 +274,6 @@ impl EntityAttributeSet {
             sorted_indices: indices.into(),
         }
     }
-
 }
 
 impl PartialEq for EntityAttributeSet {
@@ -451,25 +449,19 @@ impl EntityRegistry {
             }
         }
 
-        let (mut scope_keys, mut scope_values, mut data_point_attributes) =
-            match parent.and_then(|p| self.entities.get(p)) {
-                Some(parent) => (
-                    parent
-                        .attrs
-                        .descriptor
-                        .fields
-                        .iter()
-                        .map(|f| f.key)
-                        .collect::<Vec<_>>(),
-                    parent.attrs.values.to_vec(),
-                    parent
-                        .typed
-                        .as_ref()
-                        .map(|t| t.data_point_attributes.to_vec())
-                        .unwrap_or_default(),
-                ),
-                None => (Vec::new(), Vec::new(), Vec::new()),
-            };
+        let (mut scope_keys, mut scope_values) = match parent.and_then(|p| self.entities.get(p)) {
+            Some(parent) => (
+                parent
+                    .attrs
+                    .descriptor
+                    .fields
+                    .iter()
+                    .map(|f| f.key)
+                    .collect::<Vec<_>>(),
+                parent.attrs.values.to_vec(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         // The parent's own custom attributes are not inherited.
         if let Some(pos) = scope_keys.iter().position(|k| *k == "custom") {
             let _ = scope_keys.remove(pos);
@@ -479,21 +471,31 @@ impl EntityRegistry {
             scope_keys.push(key);
             scope_values.push(value.clone());
         }
+        // Targets of runs_on/member_of apply to every signal of the entity, so
+        // their scope attributes follow the entity's own on the scope (and are
+        // inherited by contained entities through the parent's scope).
+        for rel in &relationships {
+            if !rel.kind.projects_target_onto_scope() {
+                continue;
+            }
+            if let Some(target) = self.entities.get(rel.target).and_then(|e| e.typed.as_ref()) {
+                for (key, value) in &target.own_scope {
+                    debug_assert!(
+                        !scope_keys.contains(key),
+                        "projected scope attribute `{key}` is provided more than once"
+                    );
+                    scope_keys.push(key);
+                    scope_values.push(value.clone());
+                }
+            }
+        }
         if let Some(extra) = extra.as_ref().filter(|m| !m.is_empty()) {
             scope_keys.push("custom");
             scope_values.push(AttributeValue::Map(extra.clone()));
         }
 
-        for rel in &relationships {
-            if !rel.kind.projects_onto_data_points() {
-                continue;
-            }
-            if let Some(target) = self.entities.get(rel.target).and_then(|e| e.typed.as_ref()) {
-                data_point_attributes.extend(target.own_scope.iter().cloned());
-            }
-        }
-
-        let attrs_descriptor = intern_descriptor(descriptor.entity_type, &scope_keys, &scope_values);
+        let attrs_descriptor =
+            intern_descriptor(descriptor.entity_type, &scope_keys, &scope_values);
         let attrs = Arc::new(EntityAttributeSet::from_parts(
             attrs_descriptor,
             Some(descriptor.entity_type),
@@ -519,7 +521,6 @@ impl EntityRegistry {
                 extra,
                 relationships,
                 own_scope,
-                data_point_attributes: data_point_attributes.into(),
             }),
             refs: 1,
         })
@@ -615,16 +616,6 @@ impl EntityRegistry {
     #[must_use]
     pub fn uid(&self, key: EntityKey) -> Option<Uid> {
         self.entities.get(key).map(|entry| entry.uid)
-    }
-
-    /// Returns the data point attributes projected onto every metric of the
-    /// entity (from `runs_on` and `member_of`, inherited through `part_of`).
-    #[must_use]
-    pub fn data_point_attributes(&self, key: EntityKey) -> Option<Arc<[(&'static str, AttributeValue)]>> {
-        self.entities
-            .get(key)
-            .and_then(|entry| entry.typed.as_ref())
-            .map(|t| t.data_point_attributes.clone())
     }
 
     /// Visits all registered entities' scope attributes.
@@ -896,9 +887,10 @@ mod typed_tests {
     /// Scenario: a node is registered under a pipeline instance that runs on a core.
     /// Guarantees: the scope is the part_of chain (uids of ephemeral entities,
     /// prefixed scope attributes, no metadata, nothing from the resource-level
-    /// engine), and core.id is a data point attribute.
+    /// engine), with core.id from the instance's runs_on placed right after the
+    /// instance uid and inherited by the node.
     #[test]
-    fn projects_scope_and_data_point_attributes() {
+    fn projects_part_of_chain_and_runs_on_onto_scope() {
         let mut registry = EntityRegistry::default();
         registry.project_metadata = false;
         let (_, _, pipeline, instance) = chain(&mut registry);
@@ -916,16 +908,18 @@ mod typed_tests {
         let keys: Vec<&str> = scope.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             keys,
-            ["pipeline.uid", "pipeline.id", "pipeline_instance.uid", "node.id"]
+            [
+                "pipeline.uid",
+                "pipeline.id",
+                "pipeline_instance.uid",
+                "core.id",
+                "node.id"
+            ]
         );
         assert_eq!(scope[0].1, registry.uid(pipeline).unwrap().to_string());
-        assert_eq!(scope[3].1, "batch");
+        assert_eq!(scope[3].1, "3");
+        assert_eq!(scope[4].1, "batch");
         assert_eq!(registry.get(node).unwrap().entity_type(), Some("node"));
-
-        let dp = registry.data_point_attributes(node).expect("typed");
-        assert_eq!(dp.len(), 1);
-        assert_eq!(dp[0].0, "core.id");
-        assert_eq!(dp[0].1.to_string_value(), "3");
     }
 
     /// Scenario: two identical entities are registered.

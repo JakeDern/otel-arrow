@@ -32,10 +32,12 @@ export function aggregateMetricSets(metricSets) {
   const groups = new Map();
   metricSets.forEach((set) => {
     // Instances of a pipeline on different cores differ only by their
-    // pipeline_instance uid; collapse them on the entity's pipeline-level path.
+    // pipeline_instance uid and core.id (from runs_on); collapse them on the
+    // entity's pipeline-level path.
     const attrs = normalizeAttributes(set.attributes || {});
     const mergedAttrs = { ...attrs };
     delete mergedAttrs["pipeline_instance.uid"];
+    delete mergedAttrs["core.id"];
     const context = set.context || null;
     const attrEntries = Object.entries(mergedAttrs).sort(([a], [b]) =>
       a.localeCompare(b)
@@ -53,9 +55,8 @@ export function aggregateMetricSets(metricSets) {
     }
     (set.metrics || []).forEach((metric) => {
       // Data points of one metric differ by their data point attributes
-      // (e.g. node.id/port.id on channel metrics, core.id is dropped).
+      // (e.g. node.id/port.id on channel metrics).
       const dpAttrs = normalizeAttributes(metric.attributes || {});
-      delete dpAttrs["core.id"];
       const metricName = `${metric.name}::${JSON.stringify(
         Object.entries(dpAttrs).sort(([a], [b]) => a.localeCompare(b))
       )}`;

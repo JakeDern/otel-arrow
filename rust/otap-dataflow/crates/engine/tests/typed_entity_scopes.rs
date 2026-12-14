@@ -77,7 +77,8 @@ fn string_attrs(attrs: &[KeyValue]) -> Vec<(String, String)> {
 /// Scenario: two metric sets are registered on one node entity whose pipeline
 /// instance runs on core 3.
 /// Guarantees: both export under a single `node` scope carrying the part_of
-/// chain, and every data point carries `core.id`.
+/// chain followed by the `core.id` of the instance's `runs_on`, and data
+/// points carry no projected attributes.
 #[test]
 fn metric_sets_of_a_typed_entity_share_one_scope() {
     let registry = TelemetryRegistryHandle::new();
@@ -129,7 +130,8 @@ fn metric_sets_of_a_typed_entity_share_one_scope() {
     assert_eq!(instrumentation_scope.name, "node");
     let scope_attrs = string_attrs(&instrumentation_scope.attributes);
     let keys: Vec<&str> = scope_attrs.iter().map(|(k, _)| k.as_str()).collect();
-    assert_eq!(keys, ["pipeline_instance.uid", "node.id"]);
+    assert_eq!(keys, ["pipeline_instance.uid", "core.id", "node.id"]);
+    assert_eq!(scope_attrs[1].1, "3");
     assert_eq!(
         scope_attrs[0].1,
         registry.entity_uid(instance).unwrap().to_string()
@@ -142,10 +144,7 @@ fn metric_sets_of_a_typed_entity_share_one_scope() {
             panic!("expected a sum");
         };
         for point in &sum.data_points {
-            assert_eq!(
-                string_attrs(&point.attributes),
-                vec![("core.id".to_owned(), "3".to_owned())]
-            );
+            assert!(string_attrs(&point.attributes).is_empty());
         }
     }
     names.sort();
@@ -167,11 +166,11 @@ struct CoreIdAttributes {
 }
 
 /// Scenario: a metric set declares a registration attribute that the entity
-/// already projects onto data points.
+/// already projects onto its scope (`core.id` from `runs_on`).
 /// Guarantees: registration is rejected (debug builds).
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "provided by more than one source")]
+#[should_panic(expected = "collides with a scope attribute")]
 fn registration_attribute_collisions_are_rejected() {
     let registry = TelemetryRegistryHandle::new();
     let engine = registry.engine_entity();
