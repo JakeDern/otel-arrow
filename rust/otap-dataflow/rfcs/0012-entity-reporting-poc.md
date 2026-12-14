@@ -21,6 +21,9 @@ Branch: `rfc-entity-reporting-poc/entity-model` (off `rfc-entity-reporting-3`).
 | `a2c09b847` | Test adaptations |
 | `a5641a3b7` | Admin UI topology and selectors from entities |
 | `739622801` | admin-types fix, whole-run series in the script |
+| `a627d9587` | rustfmt only |
+| `4154d402d` | `runs_on`/`member_of` projected onto scope instead of data points |
+| `e2e167468` | `runs_on` projects the target's scope chain; `numa_node.id` on scope (restores parity with main) |
 
 ## Summary
 
@@ -32,12 +35,15 @@ Branch: `rfc-entity-reporting-poc/entity-model` (off `rfc-entity-reporting-3`).
    integration, and the UI tests.
 2. **Less redundant, same information.**
    - Scopes drop by about 68% on every workload.
-   - OTLP drops 20-40% raw and 10-25% gzip.
+   - OTLP drops 25-43% raw and 12-33% gzip.
    - Series are conserved, apart from duplicated queue gauges, which are
      removed.
-   - The cost: ephemeral uids on scopes, and attributes moved to data points,
-     make Prometheus text exposition up to 15% larger. That gets much worse if
-     metadata is also placed on scopes.
+   - Every dimension on main is kept, under the same key or a renamed one
+     (see [Dimension parity](#dimension-parity)). Placement (`numa_node.id`,
+     `core.id`) stays on the scope, as on main.
+   - The cost: ephemeral uids on scopes make Prometheus text exposition up
+     to 25% larger (topic); it is roughly flat on topology. That gets much
+     worse if metadata is also placed on scopes.
 3. **More stable for consumers.** The UI no longer infers structure from
    metric scope names and attribute aliases. Pipelines, cores, nodes, ports,
    channels, and edges come from typed relationships, and metrics join by
@@ -63,24 +69,27 @@ Method:
   values normalized between runs.
 - "POC" places only `scope` attributes on scopes (the default). "Metadata on
   scope" also projects `metadata` attributes (`OTAP_DFE_ENTITY_METADATA_ON_SCOPE=1`).
+- `runs_on` and `member_of` targets are projected onto the scope. The
+  first POC version put them on data points;
+  [the table below](#runs_on-on-scope-vs-data-points) isolates that change.
 
 | Workload | Measure | Baseline | POC | Change | Metadata on scope |
 | --- | --- | ---: | ---: | ---: | ---: |
-| topology | OTLP bytes, raw | 105,747 | 63,996 | -39.5% | -35.5% |
-| | OTLP bytes, gzip | 10,845 | 9,652 | -11.0% | -8.1% |
+| topology | OTLP bytes, raw | 105,747 | 60,829 | -42.5% | -38.5% |
+| | OTLP bytes, gzip | 10,845 | 9,489 | -12.5% | -9.6% |
 | | Scopes | 86 | 27 | -68.6% | |
 | | Distinct series (whole run) | 239 | 237 | -0.8% | |
-| | Prometheus text bytes | 155,839 | 150,300 | -3.6% | +21.7% |
-| topology_mc | OTLP bytes, raw | 207,503 | 125,715 | -39.4% | -36.2% |
-| | OTLP bytes, gzip | 14,036 | 12,632 | -10.0% | -7.5% |
+| | Prometheus text bytes | 155,839 | 161,451 | +3.6% | +28.8% |
+| topology_mc | OTLP bytes, raw | 207,503 | 119,272 | -42.5% | -38.6% |
+| | OTLP bytes, gzip | 14,036 | 11,846 | -15.6% | -12.4% |
 | | Scopes | 170 | 53 | -68.8% | |
 | | Distinct series (whole run) | 460 | 456 | -0.9% | |
-| | Prometheus text bytes | 289,748 | 270,082 | -6.8% | +20.3% |
-| topic | OTLP bytes, raw | 120,944 | 96,952 | -19.8% | -16.7% |
-| | OTLP bytes, gzip | 14,161 | 10,545 | -25.5% | -22.7% |
+| | Prometheus text bytes | 289,748 | 292,377 | +0.9% | +28.0% |
+| topic | OTLP bytes, raw | 120,944 | 90,648 | -25.0% | -21.8% |
+| | OTLP bytes, gzip | 14,161 | 9,548 | -32.6% | -31.1% |
 | | Scopes | 76 | 25 | -67.1% | |
 | | Distinct series (whole run) | 328 | 328 | 0.0% | |
-| | Prometheus text bytes | 156,111 | 180,359 | +15.5% | +39.2% |
+| | Prometheus text bytes | 156,111 | 194,558 | +24.6% | +48.3% |
 
 **Where the savings come from.**
 
@@ -88,12 +97,12 @@ Method:
   channel fall from 3.3-3.8 to 1: before, each channel had one scope per
   endpoint per metric set (`channel.sender`, `channel.receiver`, and
   `node.input`/`node.output`/`node.completion` lived on endpoint entities).
-- **Scope attribute bytes** fall 65-70%. The baseline repeated
-  `deployment.generation`, `numa.node.id`, `core.id`, `node.urn`,
-  `node.type`, and `channel.kind/mode/type/impl` on every scope: 630 such
-  attributes in one `topology` export and 508 in `topic`. The POC has none
-  on scopes. `core.id` moves to data points, and the rest is metadata on the
-  entity.
+- **Scope attribute bytes** fall 61-67%. The baseline repeated
+  `deployment.generation`, `node.urn`, `node.type`, and
+  `channel.kind/mode/type/impl` on every scope, as well as the placement
+  `numa.node.id` and `core.id`: 630 such attributes in one `topology` export
+  and 508 in `topic`. The POC keeps only the placement attributes on scopes,
+  once per entity. The rest is metadata on the entity.
 - **Duplicated queue gauges removed.** Each receiver of an MPMC channel
   reported the shared queue depth and capacity. Now they are reported once
   per channel: -2 series per MPMC channel per instance (-4 on 2 cores). The
@@ -101,21 +110,82 @@ Method:
 
 **What grew.**
 
-- **Data point attribute bytes roughly double or triple.** `core.id` is now
-  on every data point of a pipeline instance, and channel endpoint metrics
-  carry `node.id`/`port.id`. This is by design: the projection rules choose
-  data points for dimensions that are not part of identity.
+- **Data point attribute bytes grow 35-52%.** Channel endpoint metrics
+  carry `node.id`/`port.id` as registration attributes, and `topic` and
+  `protocol` moved from pseudo-entity scopes to data points. This is by
+  design: these identify a peer, not the entity.
 - **Prometheus text.** Prometheus repeats every scope attribute on every
   sample.
   - The three ephemeral uids (`pipeline_group.uid`, `pipeline.uid`,
-    `pipeline_instance.uid`) are 39-41% of the POC exposition text.
+    `pipeline_instance.uid`) are 36-40% of the POC exposition text.
   - Metric names are now qualified (`node_input_messages`), since every metric
     set of an entity shares one scope. That roughly doubles name bytes.
-  - The topic workload has 4 small pipelines, so it is uid-heavy: +15.5%
-    raw, gzip unchanged.
-  - Placing metadata on scopes makes it +20-39%.
+  - The topic workload has 4 small pipelines, so it is uid-heavy: +24.6%
+    raw, +4.2% gzip.
+  - Placing metadata on scopes makes it +28-48%.
 - **Gzip gains are much smaller than raw gains on topology.** Repeated scope
   attributes compressed well, while uids barely compress.
+
+### `runs_on` on scope vs data points
+
+The first POC version projected `runs_on` and `member_of` targets onto every
+data point. It also projected only the target's own attributes, so
+`numa.node.id`, which is on the scope on main, was lost. The current version
+projects the target's scope chain onto the scope: a pipeline instance and
+everything it contains carry `numa_node.id` and `core.id` on their scope.
+
+| Workload | Measure | Data points (first version) | Scope (current) | Change |
+| --- | --- | ---: | ---: | ---: |
+| topology | OTLP bytes, raw | 63,996 | 60,829 | -4.9% |
+| | OTLP bytes, gzip | 9,652 | 9,489 | -1.7% |
+| | Scope attribute bytes | 5,748 | 6,294 | +9.5% |
+| | Data point attribute bytes | 5,263 | 3,527 | -33.0% |
+| | Prometheus text bytes | 150,300 | 161,451 | +7.4% |
+| topology_mc | OTLP bytes, raw | 125,715 | 119,272 | -5.1% |
+| | OTLP bytes, gzip | 12,632 | 11,846 | -6.2% |
+| | Scope attribute bytes | 11,496 | 12,588 | +9.5% |
+| | Data point attribute bytes | 10,286 | 6,814 | -33.8% |
+| | Prometheus text bytes | 270,082 | 292,377 | +8.3% |
+| topic | OTLP bytes, raw | 96,952 | 90,648 | -6.5% |
+| | OTLP bytes, gzip | 10,545 | 9,548 | -9.5% |
+| | Scope attribute bytes | 5,404 | 5,908 | +9.3% |
+| | Data point attribute bytes | 4,706 | 2,322 | -50.7% |
+| | Prometheus text bytes | 180,359 | 194,558 | +7.9% |
+
+- Scopes and series are unchanged, because placement is fixed per pipeline
+  instance.
+- OTLP shrinks 5-7% raw and 2-10% gzip. This is despite adding
+  `numa_node.id`, because `core.id` is written once per scope instead of on
+  every data point.
+- Prometheus grows 7-8%, but both causes restore main's exposition:
+  - `otel_scope_numa_node_id` is back (about 8 KB in `topology`);
+  - `core.id` is again a scope label, `otel_scope_core_id`, instead of a
+    bare `core_id` (+11 bytes per sample).
+
+  The label names are now identical to main for both.
+
+### Dimension parity
+
+Comparing the union of attribute keys (scope and data point) in each
+workload against the baseline gives:
+
+| Main | POC | Where |
+| --- | --- | --- |
+| `pipeline.group.id` | `pipeline_group.id` | Scope |
+| `pipeline.id`, `node.id`, `channel.id`, `flow.id` | Same | Scope |
+| `numa.node.id` | `numa_node.id` (Prometheus label unchanged) | Scope, from `runs_on` core, `part_of` numa_node |
+| `core.id` | Same | Scope, from `runs_on` core |
+| `node.port` | `port.id` | Data point (channel endpoint registration attribute) |
+| `flow.node.decision` | `node.id` | Data point on `flow.dropped` |
+| `topic`, `protocol`, `signal`, `outcome`, ... | Same | Data point |
+| `node.urn`, `channel.kind/mode/type/impl`, `flow.purpose` | Same | Entity metadata |
+| `node.type`, `deployment.generation`, `flow.node.start/end` | `node.kind`, `pipeline_instance.deployment_generation`, `flow.start_node/end_node` | Entity metadata |
+| - | `pipeline_group.uid`, `pipeline.uid`, `pipeline_instance.uid` | Scope (new) |
+
+Entity metadata is in `/api/v1/entities`, and on the scope only with
+`OTAP_DFE_ENTITY_METADATA_ON_SCOPE=1`. No placement or identifying dimension
+is lost. Descriptive attributes are off signals by default; where to place
+them is the RFC's open question.
 
 ## Redundancies and inconsistencies eliminated
 
@@ -165,9 +235,10 @@ Heuristics removed from the UI:
   `"default"`) and a sender x receiver cross product. Nodes without channel
   metrics were pruned, so idle nodes disappeared (and this needed
   `keep_all_zeroes`). Edges now follow port -> channel -> input port.
-- **Core aggregation.** Aggregating across cores used to delete
-  `core.id`/`numa.node.id`/`thread.id` from scope attributes. Contexts now
-  carry the core explicitly.
+- **Core aggregation.** Aggregating across cores still removes the
+  placement scope attributes (`numa_node.id`, `core.id`) and the instance
+  uid, but per-core selection uses the core from the entity context
+  (`runs_on`) instead of scanning attributes.
 - **Engine card counts** (groups, pipelines) were inferred from attributes.
   They now come from entities.
 
@@ -202,13 +273,13 @@ Verification:
 
 ## Rust code size
 
-`61912aac8..HEAD`, crates only, tests included: +2,803 / -1,383.
+`61912aac8..HEAD`, Rust files in crates, tests included: +2,827 / -1,399.
 
-- telemetry: +1,037 / -45, of which about 250 lines are tests. The entity
+- telemetry: +1,051 / -61, of which about 250 lines are tests. The entity
   registry with projections is ~600 lines; the rest is registry API,
   encoder changes, and the resource uid.
 - telemetry-macros: +238. This is the `#[entity]` macro.
-- engine: +1,217 / -1,237.
+- engine: +1,220 / -1,238.
   - Removed: 13 attribute-set entity types, `register_topic_entity`, and the
     flow/node/channel attribute-set builders.
   - Added: `entities.rs` (11 entity types, ~180 lines), the entity
@@ -217,6 +288,14 @@ Verification:
 
 ## Findings and open issues
 
+- **`runs_on` projects the target's scope chain.** Projecting only the
+  target's own attributes lost `numa.node.id`, which is on the scope on main,
+  because a core is `part_of` a NUMA node. The target's whole projected scope
+  is now copied, so the scope keeps every placement dimension. The RFC states
+  this rule.
+- **ctl `troubleshoot --core` works again.** It filters on scope
+  attributes, so while `core.id` was on data points it could match nothing
+  (found by reading the code; not exercised in a run).
 - **`connected_to` cannot be immutable at registration.** Nodes and ports
   are built before channels are wired, so the registry allows adding
   `connected_to` later. That is safe because it is never projected. The RFC
@@ -231,8 +310,8 @@ Verification:
 
   Related to the RFC's telescoping future possibility.
 - **Metadata placement.** Projecting metadata onto scopes costs 3-4 points of
-  raw OTLP and 20-39% more Prometheus text. Removing it from scopes breaks
-  some existing uses, for example View selectors on `flow.purpose`. This
+  raw OTLP and 24-27 points of Prometheus text. Removing it from scopes
+  breaks some existing uses, for example View selectors on `flow.purpose`. This
   supports keeping metadata off signals by default (the RFC's open question).
 - **`flow` is a missing entity type** in the RFC table. It needs to be
   `part_of` the pipeline instance and to carry `node.id` on `flow.dropped`.
