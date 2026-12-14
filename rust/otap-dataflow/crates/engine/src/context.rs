@@ -9,7 +9,7 @@ use crate::attributes::{
 };
 use crate::entities::{
     Channel as ChannelEntity, Core, Node as NodeEntity, NumaNode, Pipeline, PipelineExtension,
-    PipelineGroup, PipelineInstance, Port,
+    PipelineGroup, PipelineInstance, PipelineInstanceWithoutUid, Port, instance_uid_on_scope,
 };
 use crate::entity_context::{current_node_telemetry_handle, node_entity_key, pipeline_entity_key};
 use crate::listener_group::ListenerGroupSnapshot;
@@ -832,16 +832,25 @@ impl PipelineContext {
         let pipeline = self
             .controller_context
             .pipeline_entity(&params.pipeline_group_id, &params.pipeline_id);
-        self.controller_context
-            .telemetry_registry_handle
-            .register_typed_entity(
-                &PipelineInstance {
+        let registry = &self.controller_context.telemetry_registry_handle;
+        if !instance_uid_on_scope() {
+            return registry.register_typed_entity(
+                &PipelineInstanceWithoutUid {
                     deployment_generation: self.deployment_generation,
                     pipeline,
                     core,
                 },
                 None,
-            )
+            );
+        }
+        registry.register_typed_entity(
+            &PipelineInstance {
+                deployment_generation: self.deployment_generation,
+                pipeline,
+                core,
+            },
+            None,
+        )
     }
 
     /// Returns the pipeline instance entity of the current pipeline thread.

@@ -75,6 +75,39 @@ pub struct PipelineInstance {
     pub core: EntityKey,
 }
 
+/// Experiment variant of [`PipelineInstance`] with no uid on scopes: it is
+/// identified on signals by its deployment generation and its placement
+/// (`runs_on`). Selected with [`INSTANCE_UID_ENV`]`=0`.
+///
+/// The generation is bumped only by create and replace rollouts; resize and
+/// runtime recovery relaunch an instance in the same generation on the same
+/// core, so this identity is unique only among concurrently live instances.
+#[entity(type = "pipeline_instance", lifetime = "stable")]
+#[derive(Debug, Clone)]
+pub struct PipelineInstanceWithoutUid {
+    /// Deployment generation of this instance.
+    #[scope]
+    pub deployment_generation: u64,
+    /// The logical pipeline.
+    #[part_of]
+    pub pipeline: EntityKey,
+    /// The core the instance runs on.
+    #[runs_on]
+    pub core: EntityKey,
+}
+
+/// Environment variable that, when set to `0` or `false`, registers pipeline
+/// instances as [`PipelineInstanceWithoutUid`]. Experiment switch for RFC 0012.
+pub const INSTANCE_UID_ENV: &str = "OTAP_DFE_ENTITY_INSTANCE_UID";
+
+/// Whether pipeline instances project their uid onto scopes (default true).
+#[must_use]
+pub fn instance_uid_on_scope() -> bool {
+    !std::env::var(INSTANCE_UID_ENV)
+        .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
+
 /// A receiver, processor, or exporter running inside a pipeline instance.
 #[entity(type = "node", lifetime = "stable")]
 #[derive(Debug, Clone)]

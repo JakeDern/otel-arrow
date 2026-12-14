@@ -33,6 +33,13 @@ use std::sync::{Arc, LazyLock};
 /// both placements can be measured.
 pub const PROJECT_METADATA_ENV: &str = "OTAP_DFE_ENTITY_METADATA_ON_SCOPE";
 
+/// Environment variable that, when set to `nearest`, keeps only the uid of the
+/// nearest ephemeral entity of the containment chain on a scope (default
+/// `all`: the uid of every ephemeral entity in the chain). Uids are globally
+/// unique, so the nearest one identifies the whole chain. Experiment switch
+/// for RFC 0012.
+pub const UID_SCOPE_ENV: &str = "OTAP_DFE_ENTITY_UID_SCOPE";
+
 /// A registry-assigned unique entity identifier (UUID v7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Uid(uuid::Uuid);
@@ -165,6 +172,7 @@ pub struct EntityRegistry {
     entities: SlotMap<EntityKey, EntityEntry>,
     entities_by_signature: HashMap<EntityAttributeSet, EntityKey>,
     project_metadata: bool,
+    nearest_uid_only: bool,
 }
 
 impl Default for EntityRegistry {
@@ -172,10 +180,14 @@ impl Default for EntityRegistry {
         let project_metadata = std::env::var(PROJECT_METADATA_ENV)
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let nearest_uid_only = std::env::var(UID_SCOPE_ENV)
+            .map(|v| v.eq_ignore_ascii_case("nearest"))
+            .unwrap_or(false);
         Self {
             entities: SlotMap::with_key(),
             entities_by_signature: HashMap::new(),
             project_metadata,
+            nearest_uid_only,
         }
     }
 }
@@ -463,6 +475,23 @@ impl EntityRegistry {
         if let Some(pos) = scope_keys.iter().position(|k| *k == "custom") {
             let _ = scope_keys.remove(pos);
             let _ = scope_values.remove(pos);
+        }
+        // With nearest-uid scopes, an ephemeral entity's own uid replaces the
+        // uids inherited from its chain. The inherited scope only holds uids of
+        // ephemeral containers (runs_on targets are stable).
+        if self.nearest_uid_only
+            && descriptor.lifetime == Lifetime::Ephemeral
+            && !descriptor.on_resource
+        {
+            let mut i = 0;
+            while i < scope_keys.len() {
+                if scope_keys[i].ends_with(".uid") {
+                    let _ = scope_keys.remove(i);
+                    let _ = scope_values.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
         }
         for (key, value) in &own_scope {
             scope_keys.push(key);
@@ -906,6 +935,7 @@ mod typed_tests {
     fn projects_part_of_chain_and_runs_on_onto_scope() {
         let mut registry = EntityRegistry::default();
         registry.project_metadata = false;
+        registry.nearest_uid_only = false;
         let (_, _, pipeline, instance) = chain(&mut registry);
         let node = registry.register_typed(
             &Node {
@@ -935,6 +965,45 @@ mod typed_tests {
         assert_eq!(scope[4].1, "3");
         assert_eq!(scope[5].1, "batch");
         assert_eq!(registry.get(node).unwrap().entity_type(), Some("node"));
+    }
+
+    /// Scenario: nearest-uid scopes are enabled and a node is registered under
+    /// an ephemeral pipeline instance of an ephemeral pipeline.
+    /// Guarantees: the node's scope carries only the instance uid (plus all
+    /// names and placement), while the pipeline's own scope keeps its uid.
+    #[test]
+    fn nearest_uid_scope_keeps_only_the_nearest_ephemeral_uid() {
+        let mut registry = EntityRegistry::default();
+        registry.project_metadata = false;
+        registry.nearest_uid_only = true;
+        let (_, _, pipeline, instance) = chain(&mut registry);
+        let node = registry.register_typed(
+            &Node {
+                id: "batch".into(),
+                urn: "urn:test".into(),
+                pipeline_instance: instance,
+                peers: Vec::new(),
+            },
+            None,
+            None,
+        );
+        let scope = scope_map(&registry, node);
+        let keys: Vec<&str> = scope.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "pipeline.id",
+                "pipeline_instance.uid",
+                "numa_node.id",
+                "core.id",
+                "node.id"
+            ]
+        );
+        assert_eq!(scope[1].1, registry.uid(instance).unwrap().to_string());
+
+        let pipeline_scope = scope_map(&registry, pipeline);
+        let keys: Vec<&str> = pipeline_scope.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["pipeline.uid", "pipeline.id"]);
     }
 
     /// Scenario: two identical entities are registered.

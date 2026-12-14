@@ -37,6 +37,7 @@ export function aggregateMetricSets(metricSets) {
     const attrs = normalizeAttributes(set.attributes || {});
     const mergedAttrs = { ...attrs };
     delete mergedAttrs["pipeline_instance.uid"];
+    delete mergedAttrs["pipeline_instance.deployment_generation"];
     delete mergedAttrs["numa_node.id"];
     delete mergedAttrs["core.id"];
     const context = set.context || null;
