@@ -973,8 +973,8 @@ mod tests {
     };
     use crate::error::ProcessorErrorKind;
     use crate::flow_metrics::{
-        FlowDroppedItemsMetrics, FlowDurationNormalMetrics,
-        FlowInputItemsMetrics, FlowOutputItemsMetrics,
+        FlowDroppedItemsMetrics, FlowDurationNormalMetrics, FlowInputItemsMetrics,
+        FlowOutputItemsMetrics,
     };
     use crate::local::message::{LocalReceiver, LocalSender};
     use crate::local::processor as local;

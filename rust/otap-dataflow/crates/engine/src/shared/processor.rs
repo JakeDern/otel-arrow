@@ -959,9 +959,7 @@ impl<PData: crate::Unwindable> crate::_private::AckNackRouting<PData> for Effect
 mod tests {
     #![allow(missing_docs)]
     use super::*;
-    use crate::flow_metrics::{
-        FlowDurationNormalMetrics, FlowOutputItemsMetrics,
-    };
+    use crate::flow_metrics::{FlowDurationNormalMetrics, FlowOutputItemsMetrics};
     use crate::shared::message::SharedSender;
     use crate::testing::{test_node, test_pipeline_ctx};
     use otel_arrow_dfe_channel::error::SendError;

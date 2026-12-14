@@ -857,7 +857,10 @@ impl PipelineContext {
     /// built outside a pipeline thread (unit tests). Without placement there is
     /// no `runs_on` relationship and therefore no `core.id` data point attribute.
     fn register_detached_pipeline_entity(&self) -> EntityKey {
-        #[otel_arrow_dfe_telemetry_macros::entity(type = "pipeline_instance", lifetime = "ephemeral")]
+        #[otel_arrow_dfe_telemetry_macros::entity(
+            type = "pipeline_instance",
+            lifetime = "ephemeral"
+        )]
         struct DetachedPipelineInstance {
             #[metadata]
             deployment_generation: u64,
@@ -882,8 +885,9 @@ impl PipelineContext {
     /// Returns the user-configured custom attributes of the node, if any.
     fn node_custom_attributes(
         &self,
-    ) -> Option<std::collections::BTreeMap<String, otel_arrow_dfe_telemetry::attributes::AttributeValue>>
-    {
+    ) -> Option<
+        std::collections::BTreeMap<String, otel_arrow_dfe_telemetry::attributes::AttributeValue>,
+    > {
         (!self.node_telemetry_attrs.is_empty())
             .then(|| config_map_to_telemetry(&self.node_telemetry_attrs))
     }

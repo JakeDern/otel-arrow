@@ -1396,8 +1396,7 @@ mod tests {
     fn flow_accumulate_then_report() {
         use crate::context::ControllerContext;
         use crate::flow_metrics::{
-            FlowDurationNormalMetrics, FlowInputItemsMetrics,
-            FlowOutputItemsMetrics,
+            FlowDurationNormalMetrics, FlowInputItemsMetrics, FlowOutputItemsMetrics,
         };
         use otel_arrow_dfe_config::node::NodeKind;
         use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;

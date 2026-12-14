@@ -576,7 +576,8 @@ struct ChannelEntityBuilder {
     kind: ChannelKind,
     destinations: Vec<otel_arrow_dfe_telemetry::registry::EntityKey>,
     key: std::cell::Cell<Option<otel_arrow_dfe_telemetry::registry::EntityKey>>,
-    registry: std::cell::RefCell<Option<otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle>>,
+    registry:
+        std::cell::RefCell<Option<otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle>>,
 }
 
 impl ChannelEntityBuilder {
@@ -1598,8 +1599,9 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         // Processors and exporters have an implicit `input` port; channels
         // deliver to it.
         if !matches!(node_type, NodeType::Receiver) {
-            node_telemetry_handle
-                .set_input_channel_key(base_ctx.register_port_entity(node_entity_key, "input".into()));
+            node_telemetry_handle.set_input_channel_key(
+                base_ctx.register_port_entity(node_entity_key, "input".into()),
+            );
         }
         // Create the guard before any fallible work so failed builds still clean up.
         let mut node_guard = Some(NodeTelemetryGuard::new(node_telemetry_handle.clone()));
@@ -1827,12 +1829,12 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     let ctx = dest_contexts.first().expect("dest_contexts is empty");
                     let telemetry = dest_telemetries.first().expect("dest_telemetries is empty");
                     let receiver_entity_key = channel_entity.receiver(
-                                telemetry,
-                                ctx,
-                                channel_mode,
-                                channel_type,
-                                channel_impl,
-                            );
+                        telemetry,
+                        ctx,
+                        channel_mode,
+                        channel_type,
+                        channel_impl,
+                    );
                     let receiver_metrics =
                         register_receiver_metrics(ctx, telemetry, receiver_entity_key);
                     let pdata_receiver = SharedReceiver::mpsc_with_metrics(
@@ -1940,12 +1942,12 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     let ctx = dest_contexts.first().expect("dest_contexts is empty");
                     let telemetry = dest_telemetries.first().expect("dest_telemetries is empty");
                     let receiver_entity_key = channel_entity.receiver(
-                                telemetry,
-                                ctx,
-                                channel_mode,
-                                channel_type,
-                                channel_impl,
-                            );
+                        telemetry,
+                        ctx,
+                        channel_mode,
+                        channel_type,
+                        channel_impl,
+                    );
                     let receiver_metrics =
                         register_receiver_metrics(ctx, telemetry, receiver_entity_key);
                     let pdata_receiver = LocalReceiver::mpsc_with_metrics(
@@ -2025,12 +2027,12 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     let ctx = dest_contexts.first().expect("dest_contexts is empty");
                     let telemetry = dest_telemetries.first().expect("dest_telemetries is empty");
                     let _receiver_entity_key = channel_entity.receiver(
-                                telemetry,
-                                ctx,
-                                channel_mode,
-                                channel_type,
-                                channel_impl,
-                            );
+                        telemetry,
+                        ctx,
+                        channel_mode,
+                        channel_type,
+                        channel_impl,
+                    );
                     Ok((
                         pdata_senders,
                         vec![Receiver::Shared(SharedReceiver::mpsc(pdata_receiver))],
@@ -2103,12 +2105,12 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     let ctx = dest_contexts.first().expect("dest_contexts is empty");
                     let telemetry = dest_telemetries.first().expect("dest_telemetries is empty");
                     let _receiver_entity_key = channel_entity.receiver(
-                                telemetry,
-                                ctx,
-                                channel_mode,
-                                channel_type,
-                                channel_impl,
-                            );
+                        telemetry,
+                        ctx,
+                        channel_mode,
+                        channel_type,
+                        channel_impl,
+                    );
                     Ok((
                         pdata_senders,
                         vec![Receiver::Local(LocalReceiver::mpsc(pdata_receiver))],

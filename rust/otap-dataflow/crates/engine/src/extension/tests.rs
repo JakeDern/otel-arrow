@@ -659,8 +659,6 @@ fn test_background_factory_capabilities_none() {
 
 // -- Extension telemetry wiring tests -----------------------------------------
 
-
-
 #[test]
 fn test_register_extension_entity_unregister_roundtrip() {
     let (ctx, registry) = crate::testing::test_extension_ctx();
@@ -683,8 +681,10 @@ fn test_register_extension_entity_unregister_roundtrip() {
 #[test]
 fn test_register_extension_channel_entity_carries_extension_scope() {
     let (ctx, registry) = crate::testing::test_extension_ctx();
-    let extension =
-        ctx.register_extension_entity("ext1".into(), crate::extension::wrapper::ExtensionVariant::Shared);
+    let extension = ctx.register_extension_entity(
+        "ext1".into(),
+        crate::extension::wrapper::ExtensionVariant::Shared,
+    );
     let key = ctx.register_extension_channel_entity(
         extension,
         "ext1:control".into(),
@@ -1183,29 +1183,26 @@ fn extension_channel_entity_isolated_across_pipelines() {
 
     let ext_ctx_a = pipe_a.extension_context();
     let ext_a = ext_ctx_a.register_extension_entity("same_ext".into(), ExtensionVariant::Shared);
-    let chan_a = ext_ctx_a
-        .register_extension_channel_entity(
-            ext_a,
-            "same_ext:control".into(),
-            ChannelMode::Shared,
-            ChannelImplementation::Tokio,
-        );
+    let chan_a = ext_ctx_a.register_extension_channel_entity(
+        ext_a,
+        "same_ext:control".into(),
+        ChannelMode::Shared,
+        ChannelImplementation::Tokio,
+    );
     let ext_ctx_b = pipe_b.extension_context();
     let ext_b = ext_ctx_b.register_extension_entity("same_ext".into(), ExtensionVariant::Shared);
-    let chan_b = ext_ctx_b
-        .register_extension_channel_entity(
-            ext_b,
-            "same_ext:control".into(),
-            ChannelMode::Shared,
-            ChannelImplementation::Tokio,
-        );
+    let chan_b = ext_ctx_b.register_extension_channel_entity(
+        ext_b,
+        "same_ext:control".into(),
+        ChannelMode::Shared,
+        ChannelImplementation::Tokio,
+    );
 
     assert_ne!(
         chan_a, chan_b,
         "extension control-channel entities must be pipeline-scoped",
     );
 }
-
 
 // An extension that panics inside its `CollectTelemetry` handler. Used to
 // verify the host treats it as a terminal `JoinPanic` without leaking into

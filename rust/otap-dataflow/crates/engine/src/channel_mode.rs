@@ -294,8 +294,12 @@ where
         || {
             let key = ext_ctx.register_extension_channel_entity(
                 entity_handle.entity_key(),
-                format!("{}:{}", control_channel_id(extension_id.as_ref()), variant.as_str())
-                    .into(),
+                format!(
+                    "{}:{}",
+                    control_channel_id(extension_id.as_ref()),
+                    variant.as_str()
+                )
+                .into(),
                 M::CHANNEL_MODE,
                 M::CHANNEL_IMPL,
             );

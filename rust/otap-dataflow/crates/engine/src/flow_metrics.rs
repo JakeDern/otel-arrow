@@ -258,7 +258,6 @@ pub struct FlowDroppedItemsMetrics {
     pub items: Counter<u64>,
 }
 
-
 /// Index of a flow_metric within the pipeline's flow_metric table.
 pub type FlowMetricId = usize;
 

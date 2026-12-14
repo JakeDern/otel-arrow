@@ -773,26 +773,22 @@ where
 
 /// Matches the dimensions that are common to every field in a metric set.
 fn view_matches_scope(view: &MetricView, metric_set: &MetricSetExport) -> bool {
-    view.selector
-        .scope_name
-        .as_deref()
-        .is_none_or(|selector| {
-            selector == metric_set.descriptor.name
-                || metric_set.attributes.entity_type() == Some(selector)
+    view.selector.scope_name.as_deref().is_none_or(|selector| {
+        selector == metric_set.descriptor.name
+            || metric_set.attributes.entity_type() == Some(selector)
+    }) && view
+        .selector
+        .scope_attributes
+        .iter()
+        .all(|(expected_key, expected_value)| {
+            metric_set
+                .attributes
+                .iter_attributes()
+                .any(|(actual_key, actual_value)| {
+                    actual_key == expected_key
+                        && scope_attribute_value_matches(expected_value, &actual_value)
+                })
         })
-        && view
-            .selector
-            .scope_attributes
-            .iter()
-            .all(|(expected_key, expected_value)| {
-                metric_set
-                    .attributes
-                    .iter_attributes()
-                    .any(|(actual_key, actual_value)| {
-                        actual_key == expected_key
-                            && scope_attribute_value_matches(expected_value, &actual_value)
-                    })
-            })
 }
 
 /// Compares one configured scalar value with its internal metric-set value.
