@@ -9,7 +9,7 @@ use crate::attributes::{
 };
 use crate::entities::{
     Channel as ChannelEntity, Core, Node as NodeEntity, NumaNode, Pipeline, PipelineExtension,
-    PipelineGroup, PipelineInstance, PipelineInstanceWithoutUid, Port, instance_uid_on_scope,
+    PipelineGroup, PipelineInstance, Port,
 };
 use crate::entity_context::{current_node_telemetry_handle, node_entity_key, pipeline_entity_key};
 use crate::listener_group::ListenerGroupSnapshot;
@@ -833,16 +833,6 @@ impl PipelineContext {
             .controller_context
             .pipeline_entity(&params.pipeline_group_id, &params.pipeline_id);
         let registry = &self.controller_context.telemetry_registry_handle;
-        if !instance_uid_on_scope() {
-            return registry.register_typed_entity(
-                &PipelineInstanceWithoutUid {
-                    deployment_generation: self.deployment_generation,
-                    pipeline,
-                    core,
-                },
-                None,
-            );
-        }
         registry.register_typed_entity(
             &PipelineInstance {
                 deployment_generation: self.deployment_generation,
@@ -864,14 +854,11 @@ impl PipelineContext {
 
     /// Registers a pipeline instance that is not placed on a core, for nodes
     /// built outside a pipeline thread (unit tests). Without placement there is
-    /// no `runs_on` relationship and therefore no `core.id` data point attribute.
+    /// no `runs_on` relationship and therefore no `core.id` scope attribute.
     fn register_detached_pipeline_entity(&self) -> EntityKey {
-        #[otel_arrow_dfe_telemetry_macros::entity(
-            type = "pipeline_instance",
-            lifetime = "ephemeral"
-        )]
+        #[otel_arrow_dfe_telemetry_macros::entity(type = "pipeline_instance")]
         struct DetachedPipelineInstance {
-            #[metadata]
+            #[scope]
             deployment_generation: u64,
             #[part_of]
             pipeline: EntityKey,

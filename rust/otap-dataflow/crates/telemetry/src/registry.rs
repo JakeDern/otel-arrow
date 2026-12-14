@@ -56,7 +56,7 @@ pub struct TelemetryRegistryHandle {
 
 /// The engine: the DFE instance running inside a process. Root of all internal
 /// entities. Carried on the signal resource (`engine.uid`), not on scopes.
-#[otel_arrow_dfe_telemetry_macros::entity(type = "engine", lifetime = "ephemeral", resource)]
+#[otel_arrow_dfe_telemetry_macros::entity(type = "engine", resource)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EngineEntity {}
 

@@ -33,13 +33,6 @@ use std::sync::{Arc, LazyLock};
 /// both placements can be measured.
 pub const PROJECT_METADATA_ENV: &str = "OTAP_DFE_ENTITY_METADATA_ON_SCOPE";
 
-/// Environment variable that, when set to `nearest`, keeps only the uid of the
-/// nearest ephemeral entity of the containment chain on a scope (default
-/// `all`: the uid of every ephemeral entity in the chain). Uids are globally
-/// unique, so the nearest one identifies the whole chain. Experiment switch
-/// for RFC 0012.
-pub const UID_SCOPE_ENV: &str = "OTAP_DFE_ENTITY_UID_SCOPE";
-
 /// A registry-assigned unique entity identifier (UUID v7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Uid(uuid::Uuid);
@@ -62,16 +55,6 @@ impl Display for Uid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Display::fmt(&self.0, f)
     }
-}
-
-/// Lifetime of an entity type relative to its containing entity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lifetime {
-    /// Cannot be recreated under the same name while its container exists.
-    Stable,
-    /// Can be recreated under the same name, or has no name. Its uid is placed
-    /// on the scope.
-    Ephemeral,
 }
 
 /// Relationship types between entities.
@@ -134,8 +117,11 @@ pub struct EntityAttributeField {
 pub struct EntityDescriptor {
     /// Entity type, e.g. `node` or `pipeline_instance`.
     pub entity_type: &'static str,
-    /// Lifetime relative to the containing entity.
-    pub lifetime: Lifetime,
+    /// Whether the entity's uid is placed on the scope of its signals (and of
+    /// the signals of every entity it contains). Declared by types whose scope
+    /// attributes do not distinguish an entity from an earlier one in the same
+    /// place, e.g. a pipeline deleted and recreated under the same name.
+    pub scope_uid: bool,
     /// Whether the entity is carried on the signal resource rather than the
     /// scope (the engine). Such entities contribute nothing to scopes.
     pub on_resource: bool,
@@ -172,7 +158,6 @@ pub struct EntityRegistry {
     entities: SlotMap<EntityKey, EntityEntry>,
     entities_by_signature: HashMap<EntityAttributeSet, EntityKey>,
     project_metadata: bool,
-    nearest_uid_only: bool,
 }
 
 impl Default for EntityRegistry {
@@ -180,14 +165,10 @@ impl Default for EntityRegistry {
         let project_metadata = std::env::var(PROJECT_METADATA_ENV)
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let nearest_uid_only = std::env::var(UID_SCOPE_ENV)
-            .map(|v| v.eq_ignore_ascii_case("nearest"))
-            .unwrap_or(false);
         Self {
             entities: SlotMap::with_key(),
             entities_by_signature: HashMap::new(),
             project_metadata,
-            nearest_uid_only,
         }
     }
 }
@@ -441,7 +422,7 @@ impl EntityRegistry {
 
         let mut own_scope = Vec::new();
         if !descriptor.on_resource {
-            if descriptor.lifetime == Lifetime::Ephemeral {
+            if descriptor.scope_uid {
                 own_scope.push((
                     intern_key(descriptor.entity_type, "uid"),
                     AttributeValue::String(uid.to_string()),
@@ -475,23 +456,6 @@ impl EntityRegistry {
         if let Some(pos) = scope_keys.iter().position(|k| *k == "custom") {
             let _ = scope_keys.remove(pos);
             let _ = scope_values.remove(pos);
-        }
-        // With nearest-uid scopes, an ephemeral entity's own uid replaces the
-        // uids inherited from its chain. The inherited scope only holds uids of
-        // ephemeral containers (runs_on targets are stable).
-        if self.nearest_uid_only
-            && descriptor.lifetime == Lifetime::Ephemeral
-            && !descriptor.on_resource
-        {
-            let mut i = 0;
-            while i < scope_keys.len() {
-                if scope_keys[i].ends_with(".uid") {
-                    let _ = scope_keys.remove(i);
-                    let _ = scope_values.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
         }
         for (key, value) in &own_scope {
             scope_keys.push(key);
@@ -849,13 +813,13 @@ mod typed_tests {
     use otel_arrow_dfe_telemetry_macros::entity;
     use std::borrow::Cow;
 
-    #[entity(type = "numa_node", lifetime = "stable")]
+    #[entity(type = "numa_node")]
     struct NumaNode {
         #[scope]
         id: u64,
     }
 
-    #[entity(type = "core", lifetime = "stable")]
+    #[entity(type = "core")]
     struct Core {
         #[scope]
         id: u64,
@@ -863,7 +827,7 @@ mod typed_tests {
         numa_node: EntityKey,
     }
 
-    #[entity(type = "pipeline", lifetime = "ephemeral")]
+    #[entity(type = "pipeline", scope_uid)]
     struct Pipeline {
         #[scope]
         id: Cow<'static, str>,
@@ -871,9 +835,9 @@ mod typed_tests {
         engine: EntityKey,
     }
 
-    #[entity(type = "pipeline_instance", lifetime = "ephemeral")]
+    #[entity(type = "pipeline_instance")]
     struct PipelineInstance {
-        #[metadata]
+        #[scope]
         deployment_generation: u64,
         #[part_of]
         pipeline: EntityKey,
@@ -881,7 +845,7 @@ mod typed_tests {
         core: EntityKey,
     }
 
-    #[entity(type = "node", lifetime = "stable")]
+    #[entity(type = "node")]
     struct Node {
         #[scope]
         id: Cow<'static, str>,
@@ -927,15 +891,15 @@ mod typed_tests {
     }
 
     /// Scenario: a node is registered under a pipeline instance that runs on a core.
-    /// Guarantees: the scope is the part_of chain (uids of ephemeral entities,
+    /// Guarantees: the scope is the part_of chain (uids of scope_uid entities,
     /// prefixed scope attributes, no metadata, nothing from the resource-level
     /// engine), with the scope of the instance's runs_on target (numa_node.id,
-    /// core.id) placed right after the instance uid and inherited by the node.
+    /// core.id) placed right after the instance's own scope attributes and
+    /// inherited by the node.
     #[test]
     fn projects_part_of_chain_and_runs_on_onto_scope() {
         let mut registry = EntityRegistry::default();
         registry.project_metadata = false;
-        registry.nearest_uid_only = false;
         let (_, _, pipeline, instance) = chain(&mut registry);
         let node = registry.register_typed(
             &Node {
@@ -954,56 +918,47 @@ mod typed_tests {
             [
                 "pipeline.uid",
                 "pipeline.id",
-                "pipeline_instance.uid",
+                "pipeline_instance.deployment_generation",
                 "numa_node.id",
                 "core.id",
                 "node.id"
             ]
         );
         assert_eq!(scope[0].1, registry.uid(pipeline).unwrap().to_string());
+        assert_eq!(scope[2].1, "2");
         assert_eq!(scope[3].1, "1");
         assert_eq!(scope[4].1, "3");
         assert_eq!(scope[5].1, "batch");
         assert_eq!(registry.get(node).unwrap().entity_type(), Some("node"));
     }
 
-    /// Scenario: nearest-uid scopes are enabled and a node is registered under
-    /// an ephemeral pipeline instance of an ephemeral pipeline.
-    /// Guarantees: the node's scope carries only the instance uid (plus all
-    /// names and placement), while the pipeline's own scope keeps its uid.
+    /// Scenario: a pipeline (scope_uid) and its pipeline instance (no
+    /// scope_uid) are registered.
+    /// Guarantees: only the pipeline contributes a uid; the instance scope is
+    /// the pipeline scope plus its own scope attributes and placement.
     #[test]
-    fn nearest_uid_scope_keeps_only_the_nearest_ephemeral_uid() {
+    fn only_scope_uid_entities_contribute_a_uid() {
         let mut registry = EntityRegistry::default();
         registry.project_metadata = false;
-        registry.nearest_uid_only = true;
         let (_, _, pipeline, instance) = chain(&mut registry);
-        let node = registry.register_typed(
-            &Node {
-                id: "batch".into(),
-                urn: "urn:test".into(),
-                pipeline_instance: instance,
-                peers: Vec::new(),
-            },
-            None,
-            None,
-        );
-        let scope = scope_map(&registry, node);
-        let keys: Vec<&str> = scope.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(
-            keys,
-            [
-                "pipeline.id",
-                "pipeline_instance.uid",
-                "numa_node.id",
-                "core.id",
-                "node.id"
-            ]
-        );
-        assert_eq!(scope[1].1, registry.uid(instance).unwrap().to_string());
 
         let pipeline_scope = scope_map(&registry, pipeline);
         let keys: Vec<&str> = pipeline_scope.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["pipeline.uid", "pipeline.id"]);
+
+        let instance_scope = scope_map(&registry, instance);
+        let keys: Vec<&str> = instance_scope.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "pipeline.uid",
+                "pipeline.id",
+                "pipeline_instance.deployment_generation",
+                "numa_node.id",
+                "core.id"
+            ]
+        );
+        assert!(registry.uid(instance).is_some());
     }
 
     /// Scenario: two identical entities are registered.

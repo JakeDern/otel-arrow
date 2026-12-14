@@ -93,7 +93,9 @@ fn plain_json(value: &AttributeValue) -> serde_json::Value {
         AttributeValue::Double(v) => serde_json::Value::from(*v),
         AttributeValue::Boolean(v) => serde_json::Value::from(*v),
         AttributeValue::Map(map) => serde_json::Value::Object(
-            map.iter().map(|(k, v)| (k.clone(), plain_json(v))).collect(),
+            map.iter()
+                .map(|(k, v)| (k.clone(), plain_json(v)))
+                .collect(),
         ),
     }
 }
@@ -106,13 +108,13 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::HashSet;
 
-    #[entity(type = "pipeline_instance", lifetime = "ephemeral")]
+    #[entity(type = "pipeline_instance", scope_uid)]
     struct PipelineInstance {
         #[part_of]
         engine: EntityKey,
     }
 
-    #[entity(type = "node", lifetime = "stable")]
+    #[entity(type = "node")]
     struct Node {
         #[scope]
         id: Cow<'static, str>,
@@ -122,7 +124,7 @@ mod tests {
         pipeline_instance: EntityKey,
     }
 
-    #[entity(type = "port", lifetime = "stable")]
+    #[entity(type = "port")]
     struct Port {
         #[scope]
         id: Cow<'static, str>,

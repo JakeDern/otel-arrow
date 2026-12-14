@@ -3,8 +3,8 @@
 
 //! DFE entity types (RFC 0012).
 //!
-//! Each type declares its lifetime, its attributes (tagged `scope` or
-//! `metadata`), and its relationships. Signals derive their scope and data point
+//! Each type declares whether its uid is placed on scopes (`scope_uid`), its
+//! attributes (tagged `scope` or `metadata`), and its relationships. Signals derive their scope and data point
 //! attributes from these declarations; see `otel_arrow_dfe_telemetry::entity`.
 //! The engine entity itself is declared in the telemetry crate
 //! (`otel_arrow_dfe_telemetry::registry::EngineEntity`) because its uid is
@@ -16,7 +16,7 @@ use otel_arrow_dfe_telemetry_macros::entity;
 use std::borrow::Cow;
 
 /// A NUMA node of the host (ambient).
-#[entity(type = "numa_node", lifetime = "stable")]
+#[entity(type = "numa_node")]
 #[derive(Debug, Clone)]
 pub struct NumaNode {
     /// NUMA node identifier.
@@ -25,7 +25,7 @@ pub struct NumaNode {
 }
 
 /// A CPU core that pipeline instances are placed on (ambient).
-#[entity(type = "core", lifetime = "stable")]
+#[entity(type = "core")]
 #[derive(Debug, Clone)]
 pub struct Core {
     /// Core identifier.
@@ -37,7 +37,7 @@ pub struct Core {
 }
 
 /// A named group of pipelines.
-#[entity(type = "pipeline_group", lifetime = "ephemeral")]
+#[entity(type = "pipeline_group")]
 #[derive(Debug, Clone)]
 pub struct PipelineGroup {
     /// Pipeline group identifier.
@@ -49,7 +49,7 @@ pub struct PipelineGroup {
 }
 
 /// A logical pipeline as defined in configuration.
-#[entity(type = "pipeline", lifetime = "ephemeral")]
+#[entity(type = "pipeline", scope_uid)]
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     /// Pipeline identifier.
@@ -61,30 +61,14 @@ pub struct Pipeline {
 }
 
 /// A runtime instance of a logical pipeline, placed on one core.
-#[entity(type = "pipeline_instance", lifetime = "ephemeral")]
+///
+/// No uid on scopes: among live instances of a pipeline, the deployment
+/// generation and the placement (`runs_on`) identify an instance. Resize and
+/// runtime recovery relaunch an instance in the same generation on the same
+/// core, and its signals continue the previous instance's series.
+#[entity(type = "pipeline_instance")]
 #[derive(Debug, Clone)]
 pub struct PipelineInstance {
-    /// Deployment generation of this instance.
-    #[metadata]
-    pub deployment_generation: u64,
-    /// The logical pipeline.
-    #[part_of]
-    pub pipeline: EntityKey,
-    /// The core the instance runs on.
-    #[runs_on]
-    pub core: EntityKey,
-}
-
-/// Experiment variant of [`PipelineInstance`] with no uid on scopes: it is
-/// identified on signals by its deployment generation and its placement
-/// (`runs_on`). Selected with [`INSTANCE_UID_ENV`]`=0`.
-///
-/// The generation is bumped only by create and replace rollouts; resize and
-/// runtime recovery relaunch an instance in the same generation on the same
-/// core, so this identity is unique only among concurrently live instances.
-#[entity(type = "pipeline_instance", lifetime = "stable")]
-#[derive(Debug, Clone)]
-pub struct PipelineInstanceWithoutUid {
     /// Deployment generation of this instance.
     #[scope]
     pub deployment_generation: u64,
@@ -96,20 +80,8 @@ pub struct PipelineInstanceWithoutUid {
     pub core: EntityKey,
 }
 
-/// Environment variable that, when set to `0` or `false`, registers pipeline
-/// instances as [`PipelineInstanceWithoutUid`]. Experiment switch for RFC 0012.
-pub const INSTANCE_UID_ENV: &str = "OTAP_DFE_ENTITY_INSTANCE_UID";
-
-/// Whether pipeline instances project their uid onto scopes (default true).
-#[must_use]
-pub fn instance_uid_on_scope() -> bool {
-    !std::env::var(INSTANCE_UID_ENV)
-        .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-        .unwrap_or(false)
-}
-
 /// A receiver, processor, or exporter running inside a pipeline instance.
-#[entity(type = "node", lifetime = "stable")]
+#[entity(type = "node")]
 #[derive(Debug, Clone)]
 pub struct Node {
     /// Node identifier.
@@ -127,7 +99,7 @@ pub struct Node {
 }
 
 /// An output port of a node, or its single input port named `input`.
-#[entity(type = "port", lifetime = "stable")]
+#[entity(type = "port")]
 #[derive(Debug, Clone)]
 pub struct Port {
     /// Port name.
@@ -139,7 +111,7 @@ pub struct Port {
 }
 
 /// A resolved runtime channel (one queue).
-#[entity(type = "channel", lifetime = "stable")]
+#[entity(type = "channel")]
 #[derive(Debug, Clone)]
 pub struct Channel {
     /// Channel identifier.
@@ -166,7 +138,7 @@ pub struct Channel {
 }
 
 /// An extension running inside a pipeline instance.
-#[entity(type = "pipeline_extension", lifetime = "stable")]
+#[entity(type = "pipeline_extension")]
 #[derive(Debug, Clone)]
 pub struct PipelineExtension {
     /// Extension identifier.
@@ -178,7 +150,7 @@ pub struct PipelineExtension {
 }
 
 /// An extension run by the engine's controller.
-#[entity(type = "controller_extension", lifetime = "stable")]
+#[entity(type = "controller_extension")]
 #[derive(Debug, Clone)]
 pub struct ControllerExtension {
     /// Extension identifier.
@@ -193,7 +165,7 @@ pub struct ControllerExtension {
 ///
 /// Not part of the RFC 0012 entity type table; added by the POC because flow
 /// metrics need an owner that is neither a node nor the pipeline instance.
-#[entity(type = "flow", lifetime = "stable")]
+#[entity(type = "flow")]
 #[derive(Debug, Clone)]
 pub struct Flow {
     /// Flow identifier.

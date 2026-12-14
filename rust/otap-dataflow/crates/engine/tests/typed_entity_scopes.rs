@@ -22,13 +22,13 @@ use otel_arrow_dfe_telemetry_macros::{entity, metric_set};
 use prost::Message;
 use std::borrow::Cow;
 
-#[entity(type = "core", lifetime = "stable")]
+#[entity(type = "core")]
 struct Core {
     #[scope]
     id: u64,
 }
 
-#[entity(type = "pipeline_instance", lifetime = "ephemeral")]
+#[entity(type = "pipeline_instance", scope_uid)]
 struct PipelineInstance {
     #[metadata]
     deployment_generation: u64,
@@ -38,7 +38,7 @@ struct PipelineInstance {
     core: EntityKey,
 }
 
-#[entity(type = "node", lifetime = "stable")]
+#[entity(type = "node")]
 struct Node {
     #[scope]
     id: Cow<'static, str>,

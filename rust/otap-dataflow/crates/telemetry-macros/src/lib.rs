@@ -1653,7 +1653,7 @@ mod tests {
 /// Declares a typed DFE entity (RFC 0012).
 ///
 /// ```ignore
-/// #[entity(type = "node", lifetime = "stable")]
+/// #[entity(type = "node")]
 /// struct Node {
 ///     #[scope]
 ///     id: Cow<'static, str>,
@@ -1664,9 +1664,10 @@ mod tests {
 /// }
 /// ```
 ///
-/// Container arguments: `type = "..."`, `lifetime = "stable" | "ephemeral"`,
-/// and the optional flag `resource` for entities carried on the signal
-/// resource instead of scopes.
+/// Container arguments: `type = "..."`, the optional flag `scope_uid` for
+/// entities whose uid is placed on the scope of their signals (and of the
+/// signals of every entity they contain), and the optional flag `resource` for
+/// entities carried on the signal resource instead of scopes.
 ///
 /// Field tags: `#[scope]` and `#[metadata]` mark attributes (the tags only
 /// determine how the attribute maps onto OTel signals); `#[part_of]`,
@@ -1686,20 +1687,21 @@ fn expand_entity(
     item: proc_macro2::TokenStream,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let mut entity_type: Option<String> = None;
-    let mut lifetime: Option<String> = None;
+    let mut scope_uid = false;
     let mut on_resource = false;
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("type") {
             entity_type = Some(meta.value()?.parse::<LitStr>()?.value());
             Ok(())
-        } else if meta.path.is_ident("lifetime") {
-            lifetime = Some(meta.value()?.parse::<LitStr>()?.value());
+        } else if meta.path.is_ident("scope_uid") {
+            scope_uid = true;
             Ok(())
         } else if meta.path.is_ident("resource") {
             on_resource = true;
             Ok(())
         } else {
-            Err(meta.error("unsupported entity argument; expected `type`, `lifetime`, or `resource`"))
+            Err(meta
+                .error("unsupported entity argument; expected `type`, `scope_uid`, or `resource`"))
         }
     });
     syn::parse::Parser::parse2(parser, attr)?;
@@ -1708,16 +1710,12 @@ fn expand_entity(
     let entity_type = entity_type
         .ok_or_else(|| syn::Error::new(s.span(), "missing `type = \"...\"` argument"))?;
     let root = telemetry_crate_root();
-    let lifetime = match lifetime.as_deref() {
-        Some("stable") => quote!(#root::entity::Lifetime::Stable),
-        Some("ephemeral") => quote!(#root::entity::Lifetime::Ephemeral),
-        _ => {
-            return Err(syn::Error::new(
-                s.span(),
-                "expected `lifetime = \"stable\"` or `lifetime = \"ephemeral\"`",
-            ));
-        }
-    };
+    if scope_uid && on_resource {
+        return Err(syn::Error::new(
+            s.span(),
+            "`scope_uid` and `resource` are exclusive: a resource entity is not on scopes",
+        ));
+    }
 
     let value_type_path = quote!(#root::descriptor::AttributeValueType);
     let attr_value_path = quote!(#root::attributes::AttributeValue);
@@ -1778,7 +1776,10 @@ fn expand_entity(
             _ => None,
         };
         let Some(seg) = last_segment else {
-            return Err(syn::Error::new(field.ty.span(), "unsupported entity field type"));
+            return Err(syn::Error::new(
+                field.ty.span(),
+                "unsupported entity field type",
+            ));
         };
         let ty_name = seg.ident.to_string();
 
@@ -1792,7 +1793,9 @@ fn expand_entity(
                          part_of, runs_on, and member_of target exactly one entity",
                     ));
                 }
-                "Option" => quote!(if let Some(target) = self.#ident { out.push((#kind, target)); }),
+                "Option" => {
+                    quote!(if let Some(target) = self.#ident { out.push((#kind, target)); })
+                }
                 "Vec" => quote!(for target in &self.#ident { out.push((#kind, *target)); }),
                 _ => {
                     return Err(syn::Error::new(
@@ -1863,7 +1866,7 @@ fn expand_entity(
             fn descriptor(&self) -> &'static #root::entity::EntityDescriptor {
                 static DESCRIPTOR: #root::entity::EntityDescriptor = #root::entity::EntityDescriptor {
                     entity_type: #entity_type,
-                    lifetime: #lifetime,
+                    scope_uid: #scope_uid,
                     on_resource: #on_resource,
                     attributes: &[#(#fields_desc),*],
                 };
