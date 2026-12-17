@@ -110,6 +110,23 @@ metrics:
     label: Egress Bytes Per Log
   - name: test_duration
     label: Test Duration
+  # Mixed-signal (file-replay) metrics.
+  - name: dropped_metrics_percentage
+    label: Dropped Metrics
+  - name: dropped_spans_percentage
+    label: Dropped Spans
+  - name: metrics_produced_rate
+    label: Offered Load Rate (Metrics)
+  - name: metrics_received_rate
+    label: Backend Received Rate (Metrics)
+  - name: spans_produced_rate
+    label: Offered Load Rate (Spans)
+  - name: spans_received_rate
+    label: Backend Received Rate (Spans)
+  - name: signals_produced_rate
+    label: Offered Load Rate (All Signals)
+  - name: signals_received_rate
+    label: Backend Received Rate (All Signals)
 
 # Suite definitions, listed by path. Each entry must point at an existing
 # YAML file with at least `name`, `slug`, `variables`, and `orchestrator_template`.
@@ -211,6 +228,16 @@ suites:
   - suites/otc/otc-logs-otap-none-attr-insert-multi-transform.yaml
   - suites/otc/otc-logs-otap-none-attr-rename-multi-transform.yaml
 
+  # isItObservable gateway file-replay (mixed-signal) suites.
+  - suites/dfe/dfe-mixed-otap-none-iio-replay.yaml
+  - suites/dfe/dfe-mixed-otap-zstd-iio-replay.yaml
+  - suites/dfe/dfe-mixed-otlp-none-iio-replay.yaml
+  - suites/dfe/dfe-mixed-otlp-zstd-iio-replay.yaml
+  - suites/otc/otc-mixed-otap-none-iio-replay.yaml
+  - suites/otc/otc-mixed-otap-zstd-iio-replay.yaml
+  - suites/otc/otc-mixed-otlp-none-iio-replay.yaml
+  - suites/otc/otc-mixed-otlp-zstd-iio-replay.yaml
+
   # Rotel
   - suites/rotel/rotel-logs-otlp-gzip-baseline.yaml
   - suites/rotel/rotel-logs-otlphttp-gzip-baseline.yaml
@@ -245,3 +272,4 @@ comparisons:
   - comparisons/log_attr_processor_rename_multi_batch.yaml
   - comparisons/log_transform_attr_processor_insert_multi_transform.yaml
   - comparisons/log_transform_attr_processor_rename_multi_transform.yaml
+  - comparisons/iio_replay.yaml

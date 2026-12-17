@@ -1,0 +1,104 @@
+{# OTC file-replay orchestrator.
+
+Single `replay` test: a DFE load generator replays a recorded OTLP-JSON archive
+(logs + metrics + traces) through an OTel Collector gateway SUT into a DFE perf
+backend.
+
+Core layout: SUT (allocated_cores + GOMAXPROCS) and backend on dedicated cores;
+load generator from core 2 upward (one contiguous block sized to the sum of the
+per-signal core counts).
+
+The capture archive is bind-mounted read-only into the load generator at
+/home/nonroot/replay. See dfe-replay.yaml for the `replay_data_dir` notes.
+#}
+{%- set logs_cores    = (variables.logs_replay_cores    | default(1)) | int %}
+{%- set metrics_cores = (variables.metrics_replay_cores | default(1)) | int %}
+{%- set traces_cores  = (variables.traces_replay_cores  | default(1)) | int %}
+{%- set loadgen_cores = logs_cores + metrics_cores + traces_cores %}
+{%- set loadgen_start = 2 %}
+{%- set loadgen_end = loadgen_start + loadgen_cores - 1 %}
+{%- set replay_dir = variables.replay_data_dir | default("../pipeline_perf_test/test_suites/comparison_dashboard/replay_samples") %}
+name: {{suite_name}}
+components:
+  load-generator:
+    deployment:
+      docker:
+        image: {{df_engine_image}}
+        network: testbed
+        ports:
+          - "8085:8080"
+        volumes:
+          - '{{data_dir}}/loadgen-config.rendered.yaml:/home/nonroot/config.yaml:ro'
+          - '{{replay_dir}}:/home/nonroot/replay:ro'
+        command:
+          - "--config"
+          - "./config.yaml"
+          - "--http-admin-bind"
+          - "0.0.0.0:8080"
+    monitoring:
+      docker_component:
+        allocated_cores: {{ loadgen_cores }}
+      prometheus:
+        endpoint: http://localhost:8085/api/v1/telemetry/metrics?format=prometheus&reset=false
+  go-collector:
+    deployment:
+      docker:
+        image: {{otelcol_image}}
+        network: testbed
+        ports:
+          - "8086:8086"
+        volumes:
+          - '{{data_dir}}/otelcol-config.rendered.yaml:/tmp/config.yaml:ro'
+        environment:
+          - GOMAXPROCS={{variables.otelcol_gomaxprocs | default(1)}}
+{%- if variables.otelcol_gomemlimit is defined %}
+          - GOMEMLIMIT={{variables.otelcol_gomemlimit}}
+{%- endif %}
+        command:
+          - "--config"
+          - "/tmp/config.yaml"
+    monitoring:
+      docker_component:
+        allocated_cores: 1
+      prometheus:
+        endpoint: http://localhost:8086/metrics
+  backend-service:
+    deployment:
+      docker:
+        image: {{df_engine_image}}
+        network: testbed
+        ports:
+          - "8087:8080"
+        volumes:
+          - '{{data_dir}}/backend-config.rendered.yaml:/home/nonroot/config.yaml:ro'
+        command:
+          - "--config"
+          - "./config.yaml"
+          - "--http-admin-bind"
+          - "0.0.0.0:8080"
+    monitoring:
+      docker_component:
+        allocated_cores: 1
+      prometheus:
+        endpoint: http://localhost:8087/api/v1/telemetry/metrics?format=prometheus&reset=false
+
+{% macro forward_variables() -%}
+{%- for k, v in variables.items() %}
+        {{ k }}: {{ v | tojson }}
+{%- endfor %}
+        variables: {{ variables | tojson }}
+{%- endmacro -%}
+
+tests:
+  - name: replay
+    from_template:
+      path: ../pipeline_perf_test/test_suites/comparison_dashboard/templates/steps/otelcol.yaml
+      variables:{{ forward_variables() }}
+        data_dir: {{data_dir}}
+        test_dir: {{data_dir}}/tests/replay
+        report_name: "OTel Collector Replay - {{suite_name}}"
+        observation_interval: {{observation_interval}}
+        backend_core_start: 1
+        backend_core_end: 1
+        loadgen_core_start: {{ loadgen_start }}
+        loadgen_core_end: {{ loadgen_end }}

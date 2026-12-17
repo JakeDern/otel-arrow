@@ -1,0 +1,26 @@
+name: OTC IIO Gateway Replay (OTLP, Zstd)
+slug: otc_mixed_otlp_zstd_iio_replay
+description: OpenTelemetry Collector isItObservable-style gateway over OTLP (zstd compression), replaying a recorded logs+metrics+traces archive through the common work set.
+orchestrator_template: ../pipeline_perf_test/test_suites/comparison_dashboard/templates/orchestrator/otc-replay.yaml
+
+meta:
+  binary: otc
+  protocols: [otlp]
+  signals: [logs, metrics, traces]
+  compression: zstd
+
+variables:
+  report: ../pipeline_perf_test/test_suites/comparison_dashboard/reports/report_mixed.yaml
+  collector_config: ../pipeline_perf_test/test_suites/comparison_dashboard/templates/otelcol/otlp-iio-gateway.yaml.j2
+  loadgen_config: ../pipeline_perf_test/test_suites/comparison_dashboard/templates/loadgen/replay-otlp.yaml.j2
+  backend_config: ../pipeline_perf_test/test_suites/comparison_dashboard/templates/backend/otlp.yaml.j2
+  protocol: otlp
+  compression_method: zstd
+  otelcol_gomaxprocs: 1
+  # Per-signal replay rate (total across cores) and core budget.
+  logs_replay_rate: 50000
+  metrics_replay_rate: 50000
+  traces_replay_rate: 50000
+  logs_replay_cores: 1
+  metrics_replay_cores: 1
+  traces_replay_cores: 1

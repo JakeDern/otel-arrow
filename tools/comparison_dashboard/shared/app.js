@@ -261,7 +261,7 @@ const activeCharts = new Map();
 
 function getColor(index) { const p = getActivePalette(); return p[index % p.length]; }
 
-const RECEIVED_RATE_METRICS = ["logs_received_rate", "metrics_received_rate", "spans_received_rate"];
+const RECEIVED_RATE_METRICS = ["signals_received_rate", "logs_received_rate", "metrics_received_rate", "spans_received_rate"];
 
 function hasBackpressure(metricsArray, loadgenRate) {
   if (!metricsArray) return false;
@@ -572,6 +572,8 @@ const TIMESERIES_METRICS = [
   { key: "metrics_received_rate", label: "Backend Received Rate", unit: "metrics/sec", avg: "metrics_received_rate" },
   { key: "spans_produced_rate", label: "Offered Load Rate", unit: "spans/sec", avg: "spans_produced_rate" },
   { key: "spans_received_rate", label: "Backend Received Rate", unit: "spans/sec", avg: "spans_received_rate" },
+  { key: "signals_produced_rate", label: "Offered Load Rate", unit: "signals/sec", avg: "signals_produced_rate" },
+  { key: "signals_received_rate", label: "Backend Received Rate", unit: "signals/sec", avg: "signals_received_rate" },
 ];
 
 const SCALAR_ONLY_METRICS = [

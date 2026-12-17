@@ -1,0 +1,26 @@
+name: DFE IIO Gateway Replay (OTLP, Zstd)
+slug: dfe_mixed_otlp_zstd_iio_replay
+description: Dataflow Engine isItObservable-style gateway over OTLP (zstd compression), replaying a recorded logs+metrics+traces archive through the common work set.
+orchestrator_template: ../pipeline_perf_test/test_suites/comparison_dashboard/templates/orchestrator/dfe-replay.yaml
+
+meta:
+  binary: dfe
+  protocols: [otlp]
+  signals: [logs, metrics, traces]
+  compression: zstd
+
+variables:
+  report: ../pipeline_perf_test/test_suites/comparison_dashboard/reports/report_mixed.yaml
+  engine_config: ../pipeline_perf_test/test_suites/comparison_dashboard/templates/engine/otlp-iio-gateway.yaml.j2
+  loadgen_config: ../pipeline_perf_test/test_suites/comparison_dashboard/templates/loadgen/replay-otlp.yaml.j2
+  backend_config: ../pipeline_perf_test/test_suites/comparison_dashboard/templates/backend/otlp.yaml.j2
+  protocol: otlp
+  compression_method: zstd
+  wait_for_result: true
+  # Per-signal replay rate (total across cores) and core budget.
+  logs_replay_rate: 50000
+  metrics_replay_rate: 50000
+  traces_replay_rate: 50000
+  logs_replay_cores: 1
+  metrics_replay_cores: 1
+  traces_replay_cores: 1

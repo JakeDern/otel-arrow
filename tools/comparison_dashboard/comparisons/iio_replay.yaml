@@ -1,0 +1,48 @@
+slug: iio_replay
+name: isItObservable Gateway (File Replay)
+description: >-
+  DFE vs OTel Collector reproduction of the isItObservable df-engine benchmark.
+  Each engine runs the same gateway work set (resource enrichment, /health span
+  drop, Summary-metric drop, log severity + e-mail redaction, batching) while a
+  file-replay load generator replays a recorded logs+metrics+traces archive.
+  Compared end to end over OTAP and OTLP, with and without zstd compression.
+
+chart:
+  axes:
+    x:
+      title: Offered Load (signals/sec)
+      description: Combined replay rate across logs, metrics, and traces. Default is 3 x 50k == 150,000 signals/sec.
+
+tests:
+  - name: replay
+    loadgen_rate: 150000
+    label: 150k
+
+suites:
+  # DFE
+  - name: DFE IIO Gateway Replay (OTAP, None)
+    slug: dfe_mixed_otap_none_iio_replay
+    short: DFE OTAP/None
+  - name: DFE IIO Gateway Replay (OTAP, Zstd)
+    slug: dfe_mixed_otap_zstd_iio_replay
+    short: DFE OTAP/Zstd
+  - name: DFE IIO Gateway Replay (OTLP, None)
+    slug: dfe_mixed_otlp_none_iio_replay
+    short: DFE OTLP/None
+  - name: DFE IIO Gateway Replay (OTLP, Zstd)
+    slug: dfe_mixed_otlp_zstd_iio_replay
+    short: DFE OTLP/Zstd
+
+  # OTC
+  - name: OTC IIO Gateway Replay (OTAP, None)
+    slug: otc_mixed_otap_none_iio_replay
+    short: OTC OTAP/None
+  - name: OTC IIO Gateway Replay (OTAP, Zstd)
+    slug: otc_mixed_otap_zstd_iio_replay
+    short: OTC OTAP/Zstd
+  - name: OTC IIO Gateway Replay (OTLP, None)
+    slug: otc_mixed_otlp_none_iio_replay
+    short: OTC OTLP/None
+  - name: OTC IIO Gateway Replay (OTLP, Zstd)
+    slug: otc_mixed_otlp_zstd_iio_replay
+    short: OTC OTLP/Zstd

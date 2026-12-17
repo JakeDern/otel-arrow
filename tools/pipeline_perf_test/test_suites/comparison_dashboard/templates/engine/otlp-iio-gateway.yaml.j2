@@ -1,0 +1,144 @@
+{# DFE "isItObservable" gateway (OTLP gRPC in / OTLP gRPC out).
+
+Same common work set as otap-iio-gateway.yaml.j2; only the transport changes.
+See that file for the full rationale and documented gaps.
+#}
+version: otel_dataflow/v1
+policies:
+  channel_capacity:
+    control:
+      node: 100
+      pipeline: 100
+    pdata: 100
+  resources:
+    core_allocation:
+      type: core_set
+      set:
+        - start: {{core_start}}
+          end: {{core_end}}
+engine:
+  telemetry:
+    logs:
+      level: info
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          receiver:
+            type: urn:otel:receiver:otlp
+            config:
+              protocols:
+                grpc:
+                  listening_addr: 0.0.0.0:4317
+                  wait_for_result: {% if wait_for_result | default(false) %}true{% else %}false{% endif %}
+
+          enrich_logs:
+            type: urn:otel:processor:attribute
+            config:
+              apply_to: ["resource"]
+              actions:
+                - { action: upsert, key: k8s.cluster.name, value: benchmark-cluster }
+                - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
+                - { action: upsert, key: pipeline, value: otel-arrow }
+          enrich_metrics:
+            type: urn:otel:processor:attribute
+            config:
+              apply_to: ["resource"]
+              actions:
+                - { action: upsert, key: k8s.cluster.name, value: benchmark-cluster }
+                - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
+                - { action: upsert, key: pipeline, value: otel-arrow }
+          enrich_traces:
+            type: urn:otel:processor:attribute
+            config:
+              apply_to: ["resource"]
+              actions:
+                - { action: upsert, key: k8s.cluster.name, value: benchmark-cluster }
+                - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
+                - { action: upsert, key: pipeline, value: otel-arrow }
+
+          router:
+            type: urn:otel:processor:type_router
+            outputs: ["logs", "metrics", "traces"]
+            config: {}
+
+          transform_logs:
+            type: urn:otel:processor:transform
+            config:
+              opl_query: |
+                logs
+                | if (contains(body, "error")) { set severity_text = "ERROR" } else { set severity_text = "CLEARED" }
+                | if (matches(body, r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9._-]+")) { set attributes["pii.email.detected"] = "true", body = concat("REDACTED:", encode(sha256(body), "hex")) }
+
+          drop_summary:
+            type: urn:otel:processor:transform
+            config:
+              opl_query: |
+                summaries
+                | drop
+
+          drop_health:
+            type: urn:otel:processor:filter
+            config:
+              traces:
+                exclude:
+                  match_type: strict
+                  span_attributes:
+                    - { key: url.path, value: /health }
+
+          batch_logs:
+            type: urn:otel:processor:batch
+            config:
+              max_batch_duration: 5s
+              otap: { min_size: 8192, max_size: 16384, sizer: items }
+              otlp: { min_size: 8192, max_size: 16384, sizer: items }
+          batch_metrics:
+            type: urn:otel:processor:batch
+            config:
+              max_batch_duration: 5s
+              otap: { min_size: 8192, max_size: 16384, sizer: items }
+              otlp: { min_size: 8192, max_size: 16384, sizer: items }
+          batch_traces:
+            type: urn:otel:processor:batch
+            config:
+              max_batch_duration: 5s
+              otap: { min_size: 8192, max_size: 16384, sizer: items }
+              otlp: { min_size: 8192, max_size: 16384, sizer: items }
+
+          retry:
+            type: urn:otel:processor:retry
+            config:
+              initial_interval: 1s
+              max_interval: 30s
+
+          exporter:
+            type: urn:otel:exporter:otlp_grpc
+            config:
+              grpc_endpoint: http://{{backend_hostname}}:1235
+              compression_method: {% if compression_method == "none" %}null{% else %}{{compression_method}}{% endif %}
+        connections:
+          - from: receiver
+            to: router
+          - from: 'router["logs"]'
+            to: enrich_logs
+          - from: 'router["metrics"]'
+            to: enrich_metrics
+          - from: 'router["traces"]'
+            to: enrich_traces
+          - from: enrich_logs
+            to: transform_logs
+          - from: transform_logs
+            to: batch_logs
+          - from: enrich_metrics
+            to: drop_summary
+          - from: drop_summary
+            to: batch_metrics
+          - from: enrich_traces
+            to: drop_health
+          - from: drop_health
+            to: batch_traces
+          - from: [batch_logs, batch_metrics, batch_traces]
+            to: retry
+          - from: retry
+            to: exporter

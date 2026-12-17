@@ -1,0 +1,158 @@
+{# File-replay load generator (OTAP exporter).
+
+Replays a recorded OTLP-JSON archive (collector file-exporter format) back
+through the system under test. Three independent pipelines -- one per signal --
+each replay their own capture files on a loop, with their own core budget and
+target rate, so the suite can match the original per-producer send rates.
+
+The replay archive is bind-mounted read-only at `/home/nonroot/replay` by the
+orchestrator template. File globs mirror the original benchmark's file names
+(`waypoint-logs-*.json`, `metrics-*.json`, `traces-*.json`).
+
+Core layout (contiguous from `loadgen_core_start`):
+  logs    -> [start                             .. start + Lc - 1]
+  metrics -> [start + Lc                         .. start + Lc + Mc - 1]
+  traces  -> [start + Lc + Mc                     .. start + Lc + Mc + Tc - 1]
+where Lc/Mc/Tc are the per-signal core counts.
+
+Rate note: `file_replay` replays every matched file on every core, and
+`signals_per_second` is per core. To hit a per-signal target total rate across
+`Nc` cores, each core is paced at `target_rate / Nc`.
+#}
+{%- set logs_cores   = (logs_replay_cores    | default(1)) | int %}
+{%- set metrics_cores = (metrics_replay_cores | default(1)) | int %}
+{%- set traces_cores = (traces_replay_cores  | default(1)) | int %}
+{%- set logs_rate    = (logs_replay_rate     | default(50000)) | int %}
+{%- set metrics_rate = (metrics_replay_rate  | default(50000)) | int %}
+{%- set traces_rate  = (traces_replay_rate   | default(50000)) | int %}
+{%- set base = core_start | int %}
+{%- set logs_start = base %}
+{%- set logs_end = logs_start + logs_cores - 1 %}
+{%- set metrics_start = logs_end + 1 %}
+{%- set metrics_end = metrics_start + metrics_cores - 1 %}
+{%- set traces_start = metrics_end + 1 %}
+{%- set traces_end = traces_start + traces_cores - 1 %}
+{%- set replay_dir = replay_mount_path | default("/home/nonroot/replay") %}
+version: otel_dataflow/v1
+policies:
+  telemetry:
+    runtime_metrics: normal
+  channel_capacity:
+    control:
+      pipeline: {{ default_pipeline_ctrl_msg_channel_size | default(100) }}
+      node: {{ default_node_ctrl_msg_channel_size | default(100) }}
+    pdata: {{ default_pdata_channel_size | default(100) }}
+
+engine:
+  telemetry:
+    # Keep metric sets of stopped pipelines scrapeable so the final counts
+    # survive the drain that precedes the last scrape (see #2731).
+    metric_unregister_grace_period: {{ metric_unregister_grace_period | default("5s") }}
+
+groups:
+  default:
+    pipelines:
+      logs:
+        policies:
+          resources:
+            core_allocation:
+              type: core_set
+              set:
+                - start: {{ logs_start }}
+                  end: {{ logs_end }}
+        nodes:
+          receiver:
+            type: "urn:otel:receiver:traffic_generator"
+            policies:
+              telemetry:
+                item_counts: true
+                size: true
+            config:
+              data_source:
+                file_replay:
+                  logs: ["{{ replay_dir }}/*logs*.json"]
+                  loop: true
+              traffic_config:
+                production_mode: {{ production_mode | default("smooth") }}
+                signals_per_second: {{ (logs_rate // logs_cores) }}
+          exporter:
+            type: "urn:otel:exporter:otap"
+            config:
+              grpc_endpoint: "http://{{ engine_hostname | default("localhost") }}:{{ exporter_port | default(4317) }}"
+              compression_method: {{ compression_method | default("none") }}
+              streams_per_signal: {{ otap_exporter_streams_per_signal | default(1) }}
+              arrow:
+                payload_compression: {{ payload_compression | default("none") }}
+        connections:
+          - from: receiver
+            to: exporter
+
+      metrics:
+        policies:
+          resources:
+            core_allocation:
+              type: core_set
+              set:
+                - start: {{ metrics_start }}
+                  end: {{ metrics_end }}
+        nodes:
+          receiver:
+            type: "urn:otel:receiver:traffic_generator"
+            policies:
+              telemetry:
+                item_counts: true
+                size: true
+            config:
+              data_source:
+                file_replay:
+                  metrics: ["{{ replay_dir }}/metrics*.json"]
+                  loop: true
+              traffic_config:
+                production_mode: {{ production_mode | default("smooth") }}
+                signals_per_second: {{ (metrics_rate // metrics_cores) }}
+          exporter:
+            type: "urn:otel:exporter:otap"
+            config:
+              grpc_endpoint: "http://{{ engine_hostname | default("localhost") }}:{{ exporter_port | default(4317) }}"
+              compression_method: {{ compression_method | default("none") }}
+              streams_per_signal: {{ otap_exporter_streams_per_signal | default(1) }}
+              arrow:
+                payload_compression: {{ payload_compression | default("none") }}
+        connections:
+          - from: receiver
+            to: exporter
+
+      traces:
+        policies:
+          resources:
+            core_allocation:
+              type: core_set
+              set:
+                - start: {{ traces_start }}
+                  end: {{ traces_end }}
+        nodes:
+          receiver:
+            type: "urn:otel:receiver:traffic_generator"
+            policies:
+              telemetry:
+                item_counts: true
+                size: true
+            config:
+              data_source:
+                file_replay:
+                  traces: ["{{ replay_dir }}/traces*.json"]
+                  loop: true
+              traffic_config:
+                production_mode: {{ production_mode | default("smooth") }}
+                signals_per_second: {{ (traces_rate // traces_cores) }}
+          exporter:
+            type: "urn:otel:exporter:otap"
+            config:
+              grpc_endpoint: "http://{{ engine_hostname | default("localhost") }}:{{ exporter_port | default(4317) }}"
+              compression_method: {{ compression_method | default("none") }}
+              streams_per_signal: {{ otap_exporter_streams_per_signal | default(1) }}
+              arrow:
+                payload_compression: {{ payload_compression | default("none") }}
+        connections:
+          - from: receiver
+            to: exporter
