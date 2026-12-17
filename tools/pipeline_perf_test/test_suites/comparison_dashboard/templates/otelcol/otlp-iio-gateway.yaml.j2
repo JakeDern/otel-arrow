@@ -8,6 +8,9 @@ receivers:
     protocols:
       grpc:
         endpoint: 0.0.0.0:4317
+        # The recorded archive has single requests up to ~8.6 MB (traces); the
+        # 4 MiB gRPC default rejects them. Matches the DFE gateway/backends.
+        max_recv_msg_size_mib: 512
 
 processors:
   resource:

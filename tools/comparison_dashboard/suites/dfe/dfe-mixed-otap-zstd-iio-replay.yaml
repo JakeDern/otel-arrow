@@ -24,3 +24,5 @@ variables:
   logs_replay_cores: 1
   metrics_replay_cores: 1
   traces_replay_cores: 1
+  # Recorded isItObservable archive (collector file-exporter JSONL).
+  replay_data_dir: /tmp/iio-test-data

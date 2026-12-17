@@ -59,7 +59,7 @@ groups:
             config:
               data_source:
                 file_replay:
-                  logs: ["{{ replay_dir }}/*logs*.json"]
+                  logs: ["{{ replay_dir }}/*logs*.json", "{{ replay_dir }}/*logs*.jsonl"]
                   loop: true
               traffic_config:
                 production_mode: {{ production_mode | default("smooth") }}
@@ -92,7 +92,7 @@ groups:
             config:
               data_source:
                 file_replay:
-                  metrics: ["{{ replay_dir }}/metrics*.json"]
+                  metrics: ["{{ replay_dir }}/metrics*.json", "{{ replay_dir }}/metrics*.jsonl"]
                   loop: true
               traffic_config:
                 production_mode: {{ production_mode | default("smooth") }}
@@ -125,7 +125,7 @@ groups:
             config:
               data_source:
                 file_replay:
-                  traces: ["{{ replay_dir }}/traces*.json"]
+                  traces: ["{{ replay_dir }}/traces*.json", "{{ replay_dir }}/traces*.jsonl"]
                   loop: true
               traffic_config:
                 production_mode: {{ production_mode | default("smooth") }}

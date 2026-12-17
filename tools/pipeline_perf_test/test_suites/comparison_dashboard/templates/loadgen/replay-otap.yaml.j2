@@ -7,7 +7,7 @@ target rate, so the suite can match the original per-producer send rates.
 
 The replay archive is bind-mounted read-only at `/home/nonroot/replay` by the
 orchestrator template. File globs mirror the original benchmark's file names
-(`waypoint-logs-*.json`, `metrics-*.json`, `traces-*.json`).
+(`waypoint-logs-*.json[l]`, `metrics-*.json[l]`, `traces-*.json[l]`).
 
 Core layout (contiguous from `loadgen_core_start`):
   logs    -> [start                             .. start + Lc - 1]
@@ -70,7 +70,7 @@ groups:
             config:
               data_source:
                 file_replay:
-                  logs: ["{{ replay_dir }}/*logs*.json"]
+                  logs: ["{{ replay_dir }}/*logs*.json", "{{ replay_dir }}/*logs*.jsonl"]
                   loop: true
               traffic_config:
                 production_mode: {{ production_mode | default("smooth") }}
@@ -105,7 +105,7 @@ groups:
             config:
               data_source:
                 file_replay:
-                  metrics: ["{{ replay_dir }}/metrics*.json"]
+                  metrics: ["{{ replay_dir }}/metrics*.json", "{{ replay_dir }}/metrics*.jsonl"]
                   loop: true
               traffic_config:
                 production_mode: {{ production_mode | default("smooth") }}
@@ -140,7 +140,7 @@ groups:
             config:
               data_source:
                 file_replay:
-                  traces: ["{{ replay_dir }}/traces*.json"]
+                  traces: ["{{ replay_dir }}/traces*.json", "{{ replay_dir }}/traces*.jsonl"]
                   loop: true
               traffic_config:
                 production_mode: {{ production_mode | default("smooth") }}

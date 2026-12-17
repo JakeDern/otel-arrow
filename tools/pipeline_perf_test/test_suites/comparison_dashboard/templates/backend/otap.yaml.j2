@@ -30,6 +30,7 @@ groups:
             config:
               listening_addr: "{{ listening_addr | default("0.0.0.0:1235") }}"
               response_stream_channel_size: 100
+              max_decoding_message_size: 512MiB
               request_compression: {% if compression_method == "none" %}none{% else %}{{compression_method}}{% endif %}
               response_compression: {% if compression_method == "none" %}none{% else %}{{compression_method}}{% endif %}
 

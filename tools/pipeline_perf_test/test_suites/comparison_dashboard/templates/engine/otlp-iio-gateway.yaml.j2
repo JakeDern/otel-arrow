@@ -31,6 +31,9 @@ groups:
               protocols:
                 grpc:
                   listening_addr: 0.0.0.0:4317
+                  # The recorded archive has single requests up to ~8.6 MB (traces); the
+                  # 4 MiB gRPC default rejects them. 512MiB matches backend/otlp.yaml.j2.
+                  max_decoding_message_size: 512MiB
                   wait_for_result: {% if wait_for_result | default(false) %}true{% else %}false{% endif %}
 
           # Every processor below is signal-aware, so one linear chain replaces

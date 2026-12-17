@@ -13,8 +13,9 @@ uncompressed OTLP JSON, one export request per line (JSONL).
 
 These stand in for the real recorded archive from the original benchmark
 (`metrics-*.json`, `traces-*.json`, `waypoint-logs-*.json`). The loadgen
-templates glob `*logs*.json`, `metrics*.json`, and `traces*.json`, so the
-real archive's rotated files drop in without a config change.
+templates glob `*logs*.json[l]`, `metrics*.json[l]`, and `traces*.json[l]`
+(both `.json` and `.jsonl`), so the real archive's rotated files drop in
+without a config change.
 
 ## Processor-exercise content
 
@@ -26,8 +27,9 @@ so the intentional-drop filters never remove anything. The log transform still
 has real work to do: two bodies contain the substring `error` and two contain
 e-mail addresses that trigger the redaction path.
 
-Once the real archive is available, drop it in a local (gitignored) directory
-and point a suite's `replay_data_dir` at it; it may contain `/health` spans and
+The `*-iio-replay` suites currently set `replay_data_dir: /tmp/iio-test-data`,
+a local copy of the real archive kept outside the repo. Remove that line to
+fall back to these samples. The real archive may contain `/health` spans and
 Summary metrics, which will show up as intentional drops.
 
 [file-exporter]: https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/exporter/fileexporter
