@@ -33,23 +33,18 @@ groups:
                   listening_addr: 0.0.0.0:4317
                   wait_for_result: {% if wait_for_result | default(false) %}true{% else %}false{% endif %}
 
-          enrich_logs:
-            type: urn:otel:processor:attribute
-            config:
-              apply_to: ["resource"]
-              actions:
-                - { action: upsert, key: k8s.cluster.name, value: benchmark-cluster }
-                - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
-                - { action: upsert, key: pipeline, value: otel-arrow }
-          enrich_metrics:
-            type: urn:otel:processor:attribute
-            config:
-              apply_to: ["resource"]
-              actions:
-                - { action: upsert, key: k8s.cluster.name, value: benchmark-cluster }
-                - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
-                - { action: upsert, key: pipeline, value: otel-arrow }
-          enrich_traces:
+          # Every processor below is signal-aware, so one linear chain replaces
+          # the per-signal branches (matching the collector's three pipelines):
+          #   - attribute and batch handle all signals; batch keeps a separate
+          #     buffer and timer per signal, like one collector batch instance
+          #     per pipeline.
+          #   - transform skips (without decoding) any signal its query source
+          #     does not select: `logs`, `summaries` (metrics only).
+          #   - filter passes logs/metrics through untouched when only a
+          #     `traces` filter is configured.
+
+          # Enrich resources with the same static keys on every signal.
+          enrich:
             type: urn:otel:processor:attribute
             config:
               apply_to: ["resource"]
@@ -58,11 +53,7 @@ groups:
                 - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
                 - { action: upsert, key: pipeline, value: otel-arrow }
 
-          router:
-            type: urn:otel:processor:type_router
-            outputs: ["logs", "metrics", "traces"]
-            config: {}
-
+          # Logs: conditional severity + e-mail body redaction (OPL).
           transform_logs:
             type: urn:otel:processor:transform
             config:
@@ -71,6 +62,7 @@ groups:
                 | if (contains(body, "error")) { set severity_text = "ERROR" } else { set severity_text = "CLEARED" }
                 | if (matches(body, r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9._-]+")) { set attributes["pii.email.detected"] = "true", body = concat("REDACTED:", encode(sha256(body), "hex")) }
 
+          # Metrics: drop Summary data points (Dynatrace OTLP cannot ingest them).
           drop_summary:
             type: urn:otel:processor:transform
             config:
@@ -78,6 +70,7 @@ groups:
                 summaries
                 | drop
 
+          # Traces: drop health-check spans.
           drop_health:
             type: urn:otel:processor:filter
             config:
@@ -87,19 +80,7 @@ groups:
                   span_attributes:
                     - { key: url.path, value: /health }
 
-          batch_logs:
-            type: urn:otel:processor:batch
-            config:
-              max_batch_duration: 5s
-              otap: { min_size: 8192, max_size: 16384, sizer: items }
-              otlp: { min_size: 8192, max_size: 16384, sizer: items }
-          batch_metrics:
-            type: urn:otel:processor:batch
-            config:
-              max_batch_duration: 5s
-              otap: { min_size: 8192, max_size: 16384, sizer: items }
-              otlp: { min_size: 8192, max_size: 16384, sizer: items }
-          batch_traces:
+          batch:
             type: urn:otel:processor:batch
             config:
               max_batch_duration: 5s
@@ -119,26 +100,16 @@ groups:
               compression_method: {% if compression_method == "none" %}null{% else %}{{compression_method}}{% endif %}
         connections:
           - from: receiver
-            to: router
-          - from: 'router["logs"]'
-            to: enrich_logs
-          - from: 'router["metrics"]'
-            to: enrich_metrics
-          - from: 'router["traces"]'
-            to: enrich_traces
-          - from: enrich_logs
+            to: enrich
+          - from: enrich
             to: transform_logs
           - from: transform_logs
-            to: batch_logs
-          - from: enrich_metrics
             to: drop_summary
           - from: drop_summary
-            to: batch_metrics
-          - from: enrich_traces
             to: drop_health
           - from: drop_health
-            to: batch_traces
-          - from: [batch_logs, batch_metrics, batch_traces]
+            to: batch
+          - from: batch
             to: retry
           - from: retry
             to: exporter

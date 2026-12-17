@@ -4,11 +4,11 @@ Reproduces the common work set derived from the original isItObservable
 df-engine vs OTel Collector benchmark, aligned so both engines do equivalent
 work:
 
-  receive -> route by signal
-    logs    -> resource enrichment -> OPL severity/redaction transform -> batch
-    metrics -> resource enrichment -> drop Summary metrics -> batch
-    traces  -> resource enrichment -> drop /health spans -> batch
-  all signals -> retry -> export
+  receive -> resource enrichment (all signals)
+    logs    -> OPL severity/redaction transform
+    metrics -> drop Summary metrics
+    traces  -> drop /health spans
+  -> batch (per-signal buffers) -> retry -> export
 
 Documented gaps vs the original (each exists on only one side or needs a live
 Kubernetes API, so neither engine reproduces them here): k8sattributes, the
@@ -49,36 +49,25 @@ groups:
               request_compression: {% if compression_method == "none" %}none{% else %}{{compression_method}}{% endif %}
               response_compression: {% if compression_method == "none" %}none{% else %}{{compression_method}}{% endif %}
 
-          # Enrich resources with the same static keys on every signal branch.
-          enrich_logs:
-            type: urn:otel:processor:attribute
-            config:
-              apply_to: ["resource"]
-              actions:
-                - { action: upsert, key: k8s.cluster.name, value: benchmark-cluster }
-                - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
-                - { action: upsert, key: pipeline, value: otel-arrow }
-          enrich_metrics:
-            type: urn:otel:processor:attribute
-            config:
-              apply_to: ["resource"]
-              actions:
-                - { action: upsert, key: k8s.cluster.name, value: benchmark-cluster }
-                - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
-                - { action: upsert, key: pipeline, value: otel-arrow }
-          enrich_traces:
-            type: urn:otel:processor:attribute
-            config:
-              apply_to: ["resource"]
-              actions:
-                - { action: upsert, key: k8s.cluster.name, value: benchmark-cluster }
-                - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
-                - { action: upsert, key: pipeline, value: otel-arrow }
+          # Every processor below is signal-aware, so one linear chain replaces
+          # the per-signal branches (matching the collector's three pipelines):
+          #   - attribute and batch handle all signals; batch keeps a separate
+          #     buffer and timer per signal, like one collector batch instance
+          #     per pipeline.
+          #   - transform skips (without decoding) any signal its query source
+          #     does not select: `logs`, `summaries` (metrics only).
+          #   - filter passes logs/metrics through untouched when only a
+          #     `traces` filter is configured.
 
-          router:
-            type: urn:otel:processor:type_router
-            outputs: ["logs", "metrics", "traces"]
-            config: {}
+          # Enrich resources with the same static keys on every signal.
+          enrich:
+            type: urn:otel:processor:attribute
+            config:
+              apply_to: ["resource"]
+              actions:
+                - { action: upsert, key: k8s.cluster.name, value: benchmark-cluster }
+                - { action: upsert, key: telemetry.pipeline.engine, value: otap-dataflow }
+                - { action: upsert, key: pipeline, value: otel-arrow }
 
           # Logs: conditional severity + e-mail body redaction (OPL).
           transform_logs:
@@ -107,19 +96,7 @@ groups:
                   span_attributes:
                     - { key: url.path, value: /health }
 
-          batch_logs:
-            type: urn:otel:processor:batch
-            config:
-              max_batch_duration: 5s
-              otap: { min_size: 8192, max_size: 16384, sizer: items }
-              otlp: { min_size: 8192, max_size: 16384, sizer: items }
-          batch_metrics:
-            type: urn:otel:processor:batch
-            config:
-              max_batch_duration: 5s
-              otap: { min_size: 8192, max_size: 16384, sizer: items }
-              otlp: { min_size: 8192, max_size: 16384, sizer: items }
-          batch_traces:
+          batch:
             type: urn:otel:processor:batch
             config:
               max_batch_duration: 5s
@@ -141,26 +118,16 @@ groups:
                 payload_compression: {{ payload_compression | default("none") }}
         connections:
           - from: receiver
-            to: router
-          - from: 'router["logs"]'
-            to: enrich_logs
-          - from: 'router["metrics"]'
-            to: enrich_metrics
-          - from: 'router["traces"]'
-            to: enrich_traces
-          - from: enrich_logs
+            to: enrich
+          - from: enrich
             to: transform_logs
           - from: transform_logs
-            to: batch_logs
-          - from: enrich_metrics
             to: drop_summary
           - from: drop_summary
-            to: batch_metrics
-          - from: enrich_traces
             to: drop_health
           - from: drop_health
-            to: batch_traces
-          - from: [batch_logs, batch_metrics, batch_traces]
+            to: batch
+          - from: batch
             to: retry
           - from: retry
             to: exporter
