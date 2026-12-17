@@ -1042,6 +1042,10 @@ attributes:
   type: string
   stability: development
   brief: The first_cursor value recorded by OTAP Dataflow internal telemetry.
+- key: first_line
+  type: int
+  stability: development
+  brief: The line number of the first line that was skipped in a file.
 - key: flow.id
   type: string
   stability: development
@@ -2329,6 +2333,10 @@ attributes:
   type: int
   stability: development
   brief: The size_hint value recorded by OTAP Dataflow internal telemetry.
+- key: skipped
+  type: int
+  stability: development
+  brief: The number of lines that were skipped in a file.
 - key: skipped_expired
   type: int
   stability: development
