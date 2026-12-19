@@ -594,7 +594,7 @@ mod test {
             Vec::new(),
             vec![AttrMatcher {
                 key: "url.path".into(),
-                value: ValueMatcher::String(Pattern::many_exact(&["/health"]).remove(0)),
+                value: ValueMatcher::String(Pattern::Exact("/health".into())),
             }],
             Vec::new(),
             Vec::new(),
@@ -605,11 +605,17 @@ mod test {
 
         let matching = Span::build()
             .name("health")
-            .attributes(vec![KeyValue::new("url.path", AnyValue::new_string("/health"))])
+            .attributes(vec![KeyValue::new(
+                "url.path",
+                AnyValue::new_string("/health"),
+            )])
             .finish();
         let non_matching = Span::build()
             .name("work")
-            .attributes(vec![KeyValue::new("url.path", AnyValue::new_string("/foo"))])
+            .attributes(vec![KeyValue::new(
+                "url.path",
+                AnyValue::new_string("/foo"),
+            )])
             .finish();
 
         // Returns (spans consumed, spans removed) for a batch of repeated templates.
@@ -640,8 +646,8 @@ mod test {
         const LARGE_MATCHING: usize = 10;
         let large_non_matching = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
         let large_total = LARGE_MATCHING + large_non_matching;
-        assert!(SMALL_MATCHING + SMALL_NON_MATCHING < ID_COLUMN_LENGTH_MIN_THRESHOLD);
-        assert!(LARGE_MATCHING <= ID_SET_MAX_LENGTH_THRESHOLD);
+        const { assert!(SMALL_MATCHING + SMALL_NON_MATCHING < ID_COLUMN_LENGTH_MIN_THRESHOLD) };
+        const { assert!(LARGE_MATCHING <= ID_SET_MAX_LENGTH_THRESHOLD) };
         assert!(LARGE_MATCHING as f64 / large_total as f64 <= IDS_PERCENTAGE_MAX_THRESHOLD);
 
         let (small_consumed, small_removed) = run(SMALL_MATCHING, SMALL_NON_MATCHING);
@@ -650,7 +656,10 @@ mod test {
         assert_eq!(large_consumed, large_total as u64);
 
         // Spans kept after filtering, (small batch, large batch).
-        let kept = (small_consumed - small_removed, large_consumed - large_removed);
+        let kept = (
+            small_consumed - small_removed,
+            large_consumed - large_removed,
+        );
         assert_eq!(
             kept,
             (SMALL_NON_MATCHING as u64, large_non_matching as u64),

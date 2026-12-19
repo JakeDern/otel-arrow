@@ -510,10 +510,16 @@ mod test {
         let filter = LogFilter::new(None, Some(exclude));
 
         let matching = LogRecord::build()
-            .attributes(vec![KeyValue::new("url.path", AnyValue::new_string("/health"))])
+            .attributes(vec![KeyValue::new(
+                "url.path",
+                AnyValue::new_string("/health"),
+            )])
             .finish();
         let non_matching = LogRecord::build()
-            .attributes(vec![KeyValue::new("url.path", AnyValue::new_string("/foo"))])
+            .attributes(vec![KeyValue::new(
+                "url.path",
+                AnyValue::new_string("/foo"),
+            )])
             .finish();
 
         // Returns (records consumed, records removed) for a batch of repeated templates.
@@ -546,8 +552,8 @@ mod test {
         const LARGE_MATCHING: usize = 10;
         let large_non_matching = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
         let large_total = LARGE_MATCHING + large_non_matching;
-        assert!(SMALL_MATCHING + SMALL_NON_MATCHING < ID_COLUMN_LENGTH_MIN_THRESHOLD);
-        assert!(LARGE_MATCHING <= ID_SET_MAX_LENGTH_THRESHOLD);
+        const { assert!(SMALL_MATCHING + SMALL_NON_MATCHING < ID_COLUMN_LENGTH_MIN_THRESHOLD) };
+        const { assert!(LARGE_MATCHING <= ID_SET_MAX_LENGTH_THRESHOLD) };
         assert!(LARGE_MATCHING as f64 / large_total as f64 <= IDS_PERCENTAGE_MAX_THRESHOLD);
 
         let (small_consumed, small_removed) = run(SMALL_MATCHING, SMALL_NON_MATCHING);
@@ -556,7 +562,10 @@ mod test {
         assert_eq!(large_consumed, large_total as u64);
 
         // Records kept after filtering, (small batch, large batch).
-        let kept = (small_consumed - small_removed, large_consumed - large_removed);
+        let kept = (
+            small_consumed - small_removed,
+            large_consumed - large_removed,
+        );
         assert_eq!(
             kept,
             (SMALL_NON_MATCHING as u64, large_non_matching as u64),
