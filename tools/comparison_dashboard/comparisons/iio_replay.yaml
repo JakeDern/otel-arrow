@@ -11,12 +11,12 @@ chart:
   axes:
     x:
       title: Offered Load (signals/sec)
-      description: Combined replay rate across logs, metrics, and traces. Default is 3 x 50k == 150,000 signals/sec.
+      description: Combined replay rate across logs, metrics, and traces. Weighted 70k traces / 20k logs / 10k metrics == 100,000 signals/sec.
 
 tests:
   - name: replay
-    loadgen_rate: 150000
-    label: 150k
+    loadgen_rate: 100000
+    label: 100k
 
 suites:
   # DFE

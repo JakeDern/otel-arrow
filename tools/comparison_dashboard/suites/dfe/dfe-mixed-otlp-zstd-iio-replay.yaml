@@ -18,9 +18,9 @@ variables:
   compression_method: zstd
   wait_for_result: true
   # Per-signal replay rate (total across cores) and core budget.
-  logs_replay_rate: 50000
-  metrics_replay_rate: 50000
-  traces_replay_rate: 50000
+  logs_replay_rate: 20000
+  metrics_replay_rate: 10000
+  traces_replay_rate: 70000
   logs_replay_cores: 1
   metrics_replay_cores: 1
   traces_replay_cores: 1
