@@ -752,7 +752,7 @@ async fn wasm_runner_observable_telemetry() {
                     &[
                         ("signal", "logs"),
                         ("outcome", "success"),
-                        ("node.port", port)
+                        ("port.id", port)
                     ]
                 ),
                 count
