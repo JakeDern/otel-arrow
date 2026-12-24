@@ -272,7 +272,7 @@ def classify(name):
     'channel'
     >>> classify('receiver.syslog_cef')
     'receiver'
-    >>> classify('otap.processor.batch')
+    >>> classify('processor.batch')
     'processor'
     >>> classify('exporter.azure_monitor')
     'exporter'
