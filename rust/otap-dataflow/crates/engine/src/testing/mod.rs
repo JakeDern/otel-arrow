@@ -376,6 +376,20 @@ pub fn take_test_extension_readiness_probe(
     wrapper.take_readiness_probe()
 }
 
+/// Registers the entity and the metric sets of an extension variant as the engine does when it
+/// keeps the variant. They are released with the returned wrapper.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn wire_test_extension(
+    wrapper: crate::extension::ExtensionWrapper,
+    ext_ctx: &ExtensionContext,
+) -> (
+    crate::extension::ExtensionWrapper,
+    otel_arrow_dfe_telemetry::registry::EntityKey,
+) {
+    wrapper.wire_telemetry(ext_ctx, &mut Default::default(), false)
+}
+
 /// Run an extension through the engine's spawn and readiness gates, then shut it down.
 ///
 /// The caller must drive `runtime` with [`tokio::runtime::LocalRuntime::block_on`].
@@ -389,24 +403,14 @@ pub fn take_test_extension_readiness_probe(
 /// Panics if an extension still running after the gate fails to shut down cleanly.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn test_extension_readiness(
-    mut wrapper: crate::extension::ExtensionWrapper,
+    wrapper: crate::extension::ExtensionWrapper,
     runtime: &LocalRuntime,
     ext_ctx: &ExtensionContext,
 ) -> Result<(), crate::error::Error> {
-    let entity_key = match wrapper.entity_key() {
-        Some(key) => key,
-        None => {
-            let (_, guard) = ext_ctx
-                .extension_telemetry_handle(wrapper.name(), wrapper.variant())
-                .into_guard();
-            let key = guard.handle().entity_key();
-            wrapper = wrapper.with_entity_telemetry_guard(guard);
-            key
-        }
-    };
+    let wired = wire_test_extension(wrapper, ext_ctx);
     let (tx, _rx) = flume::bounded(8);
     let mut lifecycle = crate::extension_lifecycle::ExtensionLifecycle::spawn(
-        vec![(wrapper, entity_key)],
+        vec![wired],
         runtime,
         otel_arrow_dfe_telemetry::reporter::MetricsReporter::new(tx),
         Default::default(),

@@ -268,13 +268,8 @@ impl Run {
         let candidate = json!(status.target_generation);
         self.capture
             .wait_until("telemetry of the candidate", |points| {
-                // The current name and the one in RFC 0012.
-                [
-                    "deployment.generation",
-                    "pipeline_instance.deployment_generation",
-                ]
-                .iter()
-                .any(|key| sum(points, "node.output.items", &[(key, candidate.clone())]) > 0)
+                let key = "pipeline_instance.deployment_generation";
+                sum(points, "node.output.items", &[(key, candidate.clone())]) > 0
             })
             .await;
         self.wait_for_last_values().await;

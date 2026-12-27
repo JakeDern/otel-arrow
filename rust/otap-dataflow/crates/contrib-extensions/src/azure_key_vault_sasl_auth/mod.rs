@@ -45,7 +45,7 @@ use self::auth::Auth;
 use self::config::Config;
 use crate::common::background_refresh::{
     AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
-    BackgroundProviderRefreshPolicy, register_auth_extension_metrics,
+    BackgroundProviderRefreshPolicy,
 };
 
 /// Shared cached SASL snapshot, acquired once by the active startup task.
@@ -72,7 +72,7 @@ fn validate_config(value: &serde_json::Value) -> Result<(), ConfigError> {
 }
 
 fn create(
-    ext_ctx: &ExtensionContext,
+    _ext_ctx: &ExtensionContext,
     name: otel_arrow_dfe_config::ExtensionId,
     ext_config: Arc<ExtensionUserConfig>,
     extension_config: &ExtensionConfig,
@@ -82,21 +82,21 @@ fn create(
     let auth = Auth::new(config).map_err(|error| ConfigError::InvalidUserConfig {
         error: error.to_string(),
     })?;
-    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
-    let metrics = register_auth_extension_metrics(&telemetry, AZURE_KEY_VAULT_SASL_AUTH_URN);
     let (tx, _rx) = watch::channel(None);
     let extension = AzureKeyVaultSaslAuthExtension::new(
         &name,
         auth,
         BackgroundProviderRefreshPolicy::once(),
         tx,
-        BackgroundProviderMetricsTracker::new(metrics),
+        BackgroundProviderMetricsTracker::unregistered(),
     );
+    let register_metrics = extension.auth_metrics_registration(AZURE_KEY_VAULT_SASL_AUTH_URN);
+
     ExtensionWrapper::builder(name, ext_config, extension_config)
         .active()
         .with_readiness_probe_timeout_override(startup_timeout)
         .shared::<AzureKeyVaultSaslAuthExtension>(extension)
-        .with_telemetry(telemetry)
+        .with_telemetry(ExtensionVariant::Shared, register_metrics)
         .build()
         .map_err(|error| ConfigError::InvalidUserConfig {
             error: error.to_string(),

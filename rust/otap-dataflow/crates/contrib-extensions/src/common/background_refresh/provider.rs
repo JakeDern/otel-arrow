@@ -4,7 +4,7 @@
 //! The generic background provider extension: `Arc<Inner>` state, and the
 //! background refresh loop driven by the active `Extension::start()` task.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -20,6 +20,7 @@ use otel_arrow_dfe_engine::capability::auth::sasl_credential_provider::{
 use otel_arrow_dfe_engine::capability::{
     CapabilityError, CapabilityErrorSource, ExtensionCapability,
 };
+use otel_arrow_dfe_engine::context::ExtensionTelemetryHandle;
 use otel_arrow_dfe_engine::control::ExtensionControlMsg;
 use otel_arrow_dfe_engine::error::Error as EngineError;
 use otel_arrow_dfe_engine::extension::EffectHandler;
@@ -32,7 +33,10 @@ use tokio::sync::watch;
 use tokio::sync::watch::Receiver;
 use tokio_stream::wrappers::WatchStream;
 
-use super::metrics::{BackgroundProviderMetrics, BackgroundProviderMetricsTracker};
+use super::metrics::{
+    AuthExtensionMetrics, BackgroundProviderMetrics, BackgroundProviderMetricsTracker,
+    register_auth_extension_metrics,
+};
 
 /// Floor between successful refreshes; avoids busy-looping on near-expired
 /// values.
@@ -236,6 +240,29 @@ impl BackgroundProviderRefreshPolicy {
                 Some(tokio::time::Instant::now() + *refresh_interval)
             }
             BackgroundProviderRefreshStrategy::Once => None,
+        }
+    }
+}
+
+impl<S, T, C> BackgroundProviderExtension<S, AuthExtensionMetrics, T, C>
+where
+    S: BackgroundProviderSource<T>,
+    T: 'static,
+    C: ExtensionCapability + 'static,
+{
+    /// Returns the step that registers `extension.auth` on the extension's entity, for the
+    /// `with_telemetry` method of the bundle builder. All clones share the registered set.
+    pub fn auth_metrics_registration(
+        &self,
+        extension_type: &'static str,
+    ) -> impl FnOnce(&ExtensionTelemetryHandle) + 'static {
+        let inner = Arc::clone(&self.inner);
+        move |telemetry| {
+            inner
+                .metrics
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .set_metrics(register_auth_extension_metrics(telemetry, extension_type));
         }
     }
 }

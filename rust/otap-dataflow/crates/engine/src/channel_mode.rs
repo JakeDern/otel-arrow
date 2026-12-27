@@ -260,6 +260,7 @@ where
         || {
             let key = ext_ctx.register_control_channel_entity(
                 extension_id.as_ref(),
+                entity_handle.entity_key(),
                 M::CHANNEL_MODE,
                 M::CHANNEL_IMPL,
             );

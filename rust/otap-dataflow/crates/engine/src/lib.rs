@@ -1027,7 +1027,6 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             otel_arrow_dfe_config::ExtensionId,
             ExtensionBundle,
             bool,
-            extension::wrapper::ExtensionEntityKeys,
         )> = Vec::new();
         for (ext_id, ext_user_config) in config.extension_iter() {
             let raw_urn = ext_user_config.r#type.as_str();
@@ -1049,13 +1048,6 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 &runtime_config,
             )
             .map_err(|e| Error::ConfigError(Box::new(e)))?;
-            let mut bundle = bundle;
-            let entity_keys = bundle.wire_telemetry(
-                ext_id.clone(),
-                &ext_ctx,
-                &mut build_state.channel_metrics,
-                basic_runtime_metrics_enabled,
-            );
             bundle
                 .register_into(factory.capabilities.as_ref(), &mut capability_registry)
                 .map_err(|e| Error::CapabilityRegistrationFailed {
@@ -1063,7 +1055,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     message: format!("{e}"),
                 })?;
             let is_background = factory.capabilities.is_none();
-            extension_bundles.push((ext_id.clone(), bundle, is_background, entity_keys));
+            extension_bundles.push((ext_id.clone(), bundle, is_background));
         }
 
         // Resolve each node's bindings against the populated registry. A
@@ -1284,34 +1276,18 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             consumed_tracker.consumed_local();
         let consumed_shared: HashSet<otel_arrow_dfe_config::ExtensionId> =
             consumed_tracker.consumed_shared();
-        let extension_wrappers: Vec<(
-            extension::ExtensionWrapper,
-            EntityKey,
-        )> = extension_bundles
+        let kept_extensions: Vec<extension::ExtensionWrapper> = extension_bundles
             .into_iter()
-            .flat_map(|(ext_id, mut bundle, is_background, entity_keys)| {
-                let mut kept: Vec<(
-                    extension::ExtensionWrapper,
-                    EntityKey,
-                )> = Vec::new();
+            .flat_map(|(ext_id, mut bundle, is_background)| {
+                let mut kept: Vec<extension::ExtensionWrapper> = Vec::new();
 
                 // Category 1: Background -- always kept, no warning.
                 if is_background {
                     if let Some(local) = bundle.take_local() {
-                        kept.push((
-                            local,
-                            entity_keys
-                                .local
-                                .expect("wire_telemetry mints a key for every present variant"),
-                        ));
+                        kept.push(local);
                     }
                     if let Some(shared) = bundle.take_shared() {
-                        kept.push((
-                            shared,
-                            entity_keys
-                                .shared
-                                .expect("wire_telemetry mints a key for every present variant"),
-                        ));
+                        kept.push(shared);
                     }
                     return kept;
                 }
@@ -1359,24 +1335,27 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 if let Some(local) = bundle.take_local()
                     && local_consumed
                 {
-                    kept.push((
-                        local,
-                        entity_keys
-                            .local
-                            .expect("wire_telemetry mints a key for every present variant"),
-                    ));
+                    kept.push(local);
                 }
                 if let Some(shared) = bundle.take_shared()
                     && shared_consumed
                 {
-                    kept.push((
-                        shared,
-                        entity_keys
-                            .shared
-                            .expect("wire_telemetry mints a key for every present variant"),
-                    ));
+                    kept.push(shared);
                 }
                 kept
+            })
+            .collect();
+
+        // Only variants that are kept get entities and metric sets.
+        let ext_ctx = pipeline_ctx.extension_context();
+        let extension_wrappers = kept_extensions
+            .into_iter()
+            .map(|wrapper| {
+                wrapper.wire_telemetry(
+                    &ext_ctx,
+                    &mut build_state.channel_metrics,
+                    basic_runtime_metrics_enabled,
+                )
             })
             .collect();
 

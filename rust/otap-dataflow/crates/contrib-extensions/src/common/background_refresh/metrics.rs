@@ -46,8 +46,7 @@ pub struct AuthExtensionAcquisitionMetrics {
 pub type AuthExtensionMetrics = MeasurementMetricSet<AuthExtensionAcquisitionMetrics>;
 
 /// Registers [`AuthExtensionAcquisitionMetrics`] on the owning extension
-/// telemetry handle with its `extension.type`, tracking the metric set for
-/// cleanup when the extension exits, is pruned, or fails construction.
+/// telemetry handle with its `extension.type`. The set is released with the extension.
 #[must_use]
 pub fn register_auth_extension_metrics(
     telemetry: &ExtensionTelemetryHandle,
@@ -99,8 +98,9 @@ fn assert_auth_extension_metrics<M: BackgroundProviderMetrics>(
     assert_reported_auth_metrics(registry, reported, expected_type);
 }
 
-/// Invokes a factory's production `create` hook and verifies it registers
-/// `extension.auth` under `expected_extension_type` with automatic cleanup.
+/// Invokes a factory's production `create` hook and wires the result as the engine does.
+/// Verifies that only the wiring registers `extension.auth`, under `expected_extension_type`,
+/// and that it is released with the extension.
 #[cfg(test)]
 pub fn assert_factory_registers_extension_auth_metrics(
     factory: &otel_arrow_dfe_engine::ExtensionFactory,
@@ -116,19 +116,24 @@ pub fn assert_factory_registers_extension_auth_metrics(
         otel_arrow_dfe_config::extension::ExtensionUserConfig::new(factory.name.into(), config),
     );
     let extension_config = otel_arrow_dfe_engine::config::ExtensionConfig::new(name.clone());
-    let bundle = (factory.create)(&ext_ctx, name, user_config, &extension_config)
+    let mut bundle = (factory.create)(&ext_ctx, name, user_config, &extension_config)
         .expect("factory.create succeeds");
+    assert_eq!(
+        (registry.entity_count(), registry.metric_set_count()),
+        (entities_before, metrics_before),
+        "the factory must not register anything"
+    );
 
+    let wrapper = bundle.take_shared().expect("the extension is shared");
+    let (wrapper, entity) = otel_arrow_dfe_engine::testing::wire_test_extension(wrapper, &ext_ctx);
     assert_eq!(
-        registry.entity_count(),
-        entities_before + 1,
-        "factory must register exactly one owning extension entity"
+        registry
+            .typed_entity(entity)
+            .expect("the extension is registered")
+            .entity_type(),
+        "pipeline_extension"
     );
-    assert_eq!(
-        registry.metric_set_count(),
-        metrics_before + 1,
-        "factory must register extension.auth metric set"
-    );
+    assert_eq!(registry.metric_set_count(), metrics_before + 1);
 
     let mut observed_types = Vec::new();
     registry.visit_current_metrics_with_item_attrs(
@@ -146,16 +151,11 @@ pub fn assert_factory_registers_extension_auth_metrics(
         "expected extension.type={expected_extension_type}, got {observed_types:?}"
     );
 
-    drop(bundle);
+    drop(wrapper);
     assert_eq!(
-        registry.metric_set_count(),
-        metrics_before,
-        "dropping unconsumed factory bundle must unregister extension.auth metric set"
-    );
-    assert_eq!(
-        registry.entity_count(),
-        entities_before,
-        "dropping unconsumed factory bundle must unregister extension entity"
+        (registry.entity_count(), registry.metric_set_count()),
+        (entities_before, metrics_before),
+        "the extension must release its entities and metric set"
     );
 }
 
@@ -244,9 +244,27 @@ impl BackgroundProviderMetrics for AuthExtensionMetrics {
     }
 }
 
+impl BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
+    /// Creates a tracker for a provider whose extension has no entity yet.
+    ///
+    /// [`BackgroundProviderExtension::auth_metrics_registration`] supplies the registered
+    /// metric set.
+    ///
+    /// [`BackgroundProviderExtension::auth_metrics_registration`]: super::provider::BackgroundProviderExtension::auth_metrics_registration
+    #[must_use]
+    pub fn unregistered() -> Self {
+        Self {
+            metrics: AuthExtensionMetrics::unregistered(),
+            registered: false,
+        }
+    }
+}
+
 /// Tracks and flushes a background provider's metric set.
 pub struct BackgroundProviderMetricsTracker<M: BackgroundProviderMetrics> {
     metrics: M,
+    /// Only checked in debug builds. The registry ignores the values of an unregistered set.
+    registered: bool,
 }
 
 impl<M: BackgroundProviderMetrics> std::fmt::Debug for BackgroundProviderMetricsTracker<M> {
@@ -259,11 +277,29 @@ impl<M: BackgroundProviderMetrics> BackgroundProviderMetricsTracker<M> {
     /// Creates a new tracker wrapping a registered metric set.
     #[must_use]
     pub fn new(metrics: M) -> Self {
-        Self { metrics }
+        Self {
+            metrics,
+            registered: true,
+        }
+    }
+
+    /// Replaces the metric set with a registered one, which has to happen before anything is
+    /// recorded.
+    pub(super) fn set_metrics(&mut self, metrics: M) {
+        self.metrics = metrics;
+        self.registered = true;
+    }
+
+    fn debug_assert_registered(&self) {
+        debug_assert!(
+            self.registered,
+            "the metric set is not registered: pass `auth_metrics_registration` to `with_telemetry`"
+        );
     }
 
     /// Flushes the metric set to the telemetry reporter.
     pub fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), TelemetryError> {
+        self.debug_assert_registered();
         self.metrics.report(reporter)
     }
 
@@ -271,6 +307,7 @@ impl<M: BackgroundProviderMetrics> BackgroundProviderMetricsTracker<M> {
     /// the terminal state on shutdown.
     #[must_use]
     pub fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
+        self.debug_assert_registered();
         self.metrics.terminal_snapshots()
     }
 
@@ -344,6 +381,17 @@ mod tests {
         let reported: Vec<_> = rx.try_iter().collect();
         assert_eq!(reported.len(), 2);
         assert_reported_auth_metrics(&registry, reported, "urn:otel:extension:test_auth");
+    }
+
+    /// Scenario: a factory creates an unregistered tracker, and its registration step never runs.
+    /// Guarantees: debug builds panic when the metrics are collected instead of losing them.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the metric set is not registered")]
+    fn collecting_unregistered_metrics_panics() {
+        let mut tracker = BackgroundProviderMetricsTracker::unregistered();
+        tracker.record_success(0.01);
+        let _ = tracker.terminal_snapshots();
     }
 
     #[test]

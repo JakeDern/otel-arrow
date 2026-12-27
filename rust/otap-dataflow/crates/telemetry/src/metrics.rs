@@ -531,6 +531,16 @@ impl<M: MeasurementMetricSetHandler> MeasurementMetricSet<M> {
         }
     }
 
+    /// Creates a metric set that belongs to no entity.
+    ///
+    /// It is a placeholder for code that needs the value before its entity exists, and has
+    /// to be replaced with a registered set before anything is recorded. The registry
+    /// ignores its snapshots.
+    #[must_use]
+    pub fn unregistered() -> Self {
+        Self::new(MetricSetKey::default(), EntityKey::default())
+    }
+
     /// Returns a mutable view of the metric struct for the given attribute
     /// combination, marking its bucket as touched so it is reported.
     #[inline]

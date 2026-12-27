@@ -71,7 +71,7 @@ use super::wrapper::ExtensionVariant;
 use super::{ExtensionBundle, ExtensionLifecycle, ExtensionWrapper};
 use crate::capability::factory::{LocalInstanceFactory, SharedInstanceFactory};
 use crate::config::ExtensionConfig;
-use crate::entity_context::{EntityTelemetryGuard, ExtensionTelemetryHandle};
+use crate::entity_context::{ExtensionTelemetryHandle, RegisterExtensionMetrics};
 use crate::error::Error;
 use crate::local::extension as local_ext;
 use crate::local::message::{LocalReceiver, LocalSender};
@@ -673,12 +673,18 @@ macro_rules! impl_with_telemetry {
     ($($stage:ty),+ $(,)?) => {
         $(
             impl $stage {
-                /// Attach an owning [`ExtensionTelemetryHandle`] built for the
-                /// matching extension variant so the engine releases its tracked
-                /// metric sets and entity on shutdown or unconsumed pruning.
+                /// Set the step that registers the metric sets of one variant.
+                ///
+                /// The engine runs it once the variant is known to be used, before any
+                /// node or extension starts, and never for a variant that it prunes. The
+                /// sets are released with the extension.
                 #[must_use]
-                pub fn with_telemetry(mut self, telemetry: ExtensionTelemetryHandle) -> Self {
-                    self.parent.set_telemetry(telemetry);
+                pub fn with_telemetry(
+                    mut self,
+                    variant: ExtensionVariant,
+                    register: impl FnOnce(&ExtensionTelemetryHandle) + 'static,
+                ) -> Self {
+                    self.parent.set_telemetry(variant, Box::new(register));
                     self
                 }
             }
@@ -717,8 +723,8 @@ pub struct ExtensionBundleBuilder {
     local_probe: Option<ReadinessProbe>,
     shared_signaller: Option<ReadinessSignaller>,
     local_signaller: Option<ReadinessSignaller>,
-    shared_telemetry: Option<EntityTelemetryGuard>,
-    local_telemetry: Option<EntityTelemetryGuard>,
+    shared_telemetry: Option<RegisterExtensionMetrics>,
+    local_telemetry: Option<RegisterExtensionMetrics>,
     telemetry_error: Option<String>,
 }
 
@@ -746,20 +752,19 @@ impl ExtensionBundleBuilder {
         }
     }
 
-    fn set_telemetry(&mut self, telemetry: ExtensionTelemetryHandle) {
-        let (variant, guard) = telemetry.into_guard();
+    fn set_telemetry(&mut self, variant: ExtensionVariant, register: RegisterExtensionMetrics) {
         let slot = match variant {
             ExtensionVariant::Shared => &mut self.shared_telemetry,
             ExtensionVariant::Local => &mut self.local_telemetry,
         };
         if slot.is_some() && self.telemetry_error.is_none() {
             self.telemetry_error = Some(format!(
-                "extension '{}': duplicate {} telemetry handle attached",
+                "extension '{}': duplicate {} telemetry registration",
                 self.name.as_ref(),
                 variant.as_str(),
             ));
         } else {
-            *slot = Some(guard);
+            *slot = Some(register);
         }
     }
 
@@ -960,7 +965,7 @@ impl ExtensionBundleBuilder {
         if shared_telemetry.is_some() && shared_decomposed.is_none() {
             return Err(Error::InternalError {
                 message: format!(
-                    "extension '{}': shared telemetry handle attached without a shared variant",
+                    "extension '{}': shared telemetry registration without a shared variant",
                     name.as_ref(),
                 ),
             });
@@ -968,7 +973,7 @@ impl ExtensionBundleBuilder {
         if local_telemetry.is_some() && local_decomposed.is_none() {
             return Err(Error::InternalError {
                 message: format!(
-                    "extension '{}': local telemetry handle attached without a local variant",
+                    "extension '{}': local telemetry registration without a local variant",
                     name.as_ref(),
                 ),
             });
@@ -1018,7 +1023,8 @@ impl ExtensionBundleBuilder {
                 name: name.clone(),
                 user_config: user_config.clone(),
                 runtime_config: runtime_config.clone(),
-                telemetry: local_telemetry,
+                telemetry: None,
+                register_metrics: local_telemetry,
                 lifecycle,
                 instance_factory: l.instance_factory,
             }
@@ -1045,7 +1051,8 @@ impl ExtensionBundleBuilder {
                 name: name.clone(),
                 user_config: user_config.clone(),
                 runtime_config: runtime_config.clone(),
-                telemetry: shared_telemetry,
+                telemetry: None,
+                register_metrics: shared_telemetry,
                 lifecycle,
                 instance_factory: s.instance_factory,
             }

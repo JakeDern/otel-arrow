@@ -5,19 +5,19 @@
 
 use crate::Interests;
 use crate::attributes::{
-    ChannelImplementation, ChannelKind, ChannelMode, ChannelType, EngineAttributeSet,
-    ExtensionAttributeSet, ExtensionScopeAttributeSet, PipelineAttributeSet,
-    config_map_to_telemetry,
+    ChannelImplementation, ChannelKind, ChannelMode, ChannelType, config_map_to_telemetry,
 };
 pub use crate::attributes::{PortAttributes, TopicAttributes};
 use crate::channel_metrics::extension_control_channel_id;
 use crate::entities::{
-    Channel, Core, Engine, InstanceEntities, InstanceOwner, Node, NumaNode, PipelineInstance,
+    Channel, Core, Engine, InstanceEntities, InstanceOwner, Node, NumaNode, PipelineExtension,
+    PipelineInstance,
 };
 pub use crate::entity_context::ExtensionTelemetryHandle;
 use crate::entity_context::{
     EntityTelemetryGuard, EntityTelemetryHandle, current_node_telemetry_handle, node_entity_key,
 };
+use crate::extension::wrapper::ExtensionVariant;
 use crate::listener_group::ListenerGroupSnapshot;
 use crate::memory_limiter::MemoryPressureState;
 use crate::node::NodeId as EngineNodeId;
@@ -910,7 +910,6 @@ impl PipelineContext {
     pub fn extension_context(&self) -> ExtensionContext {
         ExtensionContext::new(
             self.controller_context.clone(),
-            ExtensionScopeAttributeSet::pipeline(self.pipeline_attribute_set()),
             self.instance_entities.map(|entities| entities.instance),
         )
     }
@@ -995,24 +994,6 @@ impl PipelineContext {
         self.controller_context
             .telemetry_registry_handle
             .register_typed_entity(entity(instance.instance), extra_scope)
-    }
-
-    fn engine_attribute_set(&self) -> EngineAttributeSet {
-        EngineAttributeSet {
-            core_id: self.pipeline_context_params.core_id,
-            numa_node_id: self.pipeline_context_params.numa_node_id,
-        }
-    }
-
-    /// Returns the pipeline attribute set for the current pipeline context.
-    #[must_use]
-    pub fn pipeline_attribute_set(&self) -> PipelineAttributeSet {
-        PipelineAttributeSet {
-            engine_attrs: self.engine_attribute_set(),
-            pipeline_id: self.pipeline_context_params.pipeline_id.clone(),
-            pipeline_group_id: self.pipeline_context_params.pipeline_group_id.clone(),
-            deployment_generation: self.deployment_generation,
-        }
     }
 
     /// Returns a metrics registry handle.
@@ -1172,34 +1153,28 @@ impl MetricSetRegistrar for PipelineContext {
 #[derive(Clone, Debug)]
 pub struct ExtensionContext {
     controller_context: ControllerContext,
-    extension_scope: ExtensionScopeAttributeSet,
     pipeline_instance: Option<EntityKey>,
 }
 
 impl ExtensionContext {
-    /// Creates an `ExtensionContext` for the supplied host scope.
+    /// Creates an `ExtensionContext`.
     ///
     /// `pipeline_instance` is the entity of the instance that hosts the extension. The
-    /// control channels of the extension are a part of it.
-    ///
-    /// # Panics (debug builds)
-    ///
-    /// Panics if `extension_scope.kind` is empty.
+    /// extension and its control channel are a part of it.
     #[must_use]
-    pub fn new(
+    pub const fn new(
         controller_context: ControllerContext,
-        extension_scope: ExtensionScopeAttributeSet,
         pipeline_instance: Option<EntityKey>,
     ) -> Self {
-        debug_assert!(
-            !extension_scope.kind.is_empty(),
-            "ExtensionContext requires a non-empty scope kind"
-        );
         Self {
             controller_context,
-            extension_scope,
             pipeline_instance,
         }
+    }
+
+    fn pipeline_instance(&self) -> EntityKey {
+        self.pipeline_instance
+            .expect("the pipeline instance has to be registered before its extensions")
     }
 
     /// Returns the telemetry registry handle for this scope.
@@ -1208,51 +1183,47 @@ impl ExtensionContext {
         self.controller_context.telemetry_registry_handle.clone()
     }
 
-    /// Returns the attribute set for an extension hosted at this scope.
-    #[must_use]
-    pub fn extension_attribute_set(
-        &self,
-        extension_id: Cow<'static, str>,
-        variant: crate::extension::wrapper::ExtensionVariant,
-    ) -> ExtensionAttributeSet {
-        ExtensionAttributeSet {
-            extension_id,
-            extension_variant: Cow::Borrowed(variant.as_str()),
-            extension_scope: self.extension_scope.clone(),
-        }
-    }
-
-    /// Registers an extension entity at this scope.
+    /// Registers the `pipeline_extension` entity of one extension variant.
+    ///
+    /// Every call creates a new entity, which the caller has to release.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pipeline instance is not registered.
     #[must_use]
     pub(crate) fn register_extension_entity(
         &self,
         extension_id: Cow<'static, str>,
-        variant: crate::extension::wrapper::ExtensionVariant,
+        variant: ExtensionVariant,
     ) -> EntityKey {
         self.controller_context
             .telemetry_registry_handle
-            .register_entity(self.extension_attribute_set(extension_id, variant))
+            .register_typed_entity(
+                PipelineExtension {
+                    id: extension_id.into_owned(),
+                    variant,
+                    pipeline_instance: self.pipeline_instance(),
+                },
+                &[],
+            )
     }
 
-    /// Creates an owning telemetry handle for a single extension variant instance.
+    /// Registers one extension variant and returns the handle that owns its entity.
     ///
-    /// Metric sets registered through this handle are associated with the
-    /// returned extension entity and automatically unregistered alongside it
-    /// when the extension shuts down, is pruned, or fails construction.
+    /// Metric sets registered through the handle are released together with the entity.
     #[must_use]
-    pub fn extension_telemetry_handle(
+    pub(crate) fn extension_telemetry_handle(
         &self,
         extension_id: Cow<'static, str>,
-        variant: crate::extension::wrapper::ExtensionVariant,
+        variant: ExtensionVariant,
     ) -> ExtensionTelemetryHandle {
         let entity_key = self.register_extension_entity(extension_id, variant);
         let handle = EntityTelemetryHandle::new(self.metrics_registry(), entity_key);
-        ExtensionTelemetryHandle::new(variant, EntityTelemetryGuard::new(handle))
+        ExtensionTelemetryHandle::new(EntityTelemetryGuard::new(handle))
     }
 
-    /// Registers the `channel` entity of an extension's control channel.
-    ///
-    /// Extensions are not typed entities yet, so the channel has no destination.
+    /// Registers the `channel` entity of an extension's control channel, which is
+    /// connected to `extension`.
     ///
     /// # Panics
     ///
@@ -1260,13 +1231,10 @@ impl ExtensionContext {
     pub(crate) fn register_control_channel_entity(
         &self,
         extension_id: &str,
+        extension: EntityKey,
         mode: ChannelMode,
         r#impl: ChannelImplementation,
     ) -> EntityKey {
-        let pipeline_instance = self
-            .pipeline_instance
-            .expect("the pipeline instance has to be registered before its extensions");
-
         self.controller_context
             .telemetry_registry_handle
             .register_typed_entity(
@@ -1276,8 +1244,8 @@ impl ExtensionContext {
                     mode,
                     r#type: ChannelType::Mpsc,
                     r#impl,
-                    pipeline_instance,
-                    destinations: Vec::new(),
+                    pipeline_instance: self.pipeline_instance(),
+                    destinations: vec![extension],
                 },
                 &[],
             )
@@ -1286,9 +1254,8 @@ impl ExtensionContext {
     /// Registers a metric set for the given entity key.
     ///
     /// Used by engine-internal monitor/channel instrumentation that explicitly
-    /// manages metric-set unregistration on drop. Extensions should obtain an
-    /// [`ExtensionTelemetryHandle`] via [`Self::extension_telemetry_handle`]
-    /// so every metric set is automatically tracked and released.
+    /// manages metric-set unregistration on drop. Extensions register their own sets with
+    /// the `with_telemetry` step of the bundle builder.
     #[must_use]
     pub(crate) fn register_metric_set_for_entity<
         T: MetricSetHandler + Default + Debug + Send + Sync,
@@ -1368,27 +1335,6 @@ mod tests {
             ctx.resource_attributes(),
             vec![("service.instance.id".to_string(), "proc-123".to_string())]
         );
-    }
-
-    /// Scenario: a pipeline context is created with an explicitly resolved NUMA node.
-    /// Guarantees: engine telemetry reports both the selected core and NUMA node identifiers.
-    #[test]
-    fn pipeline_context_uses_resolved_numa_node_for_engine_attrs() {
-        let ctx = ControllerContext::new(TelemetryRegistryHandle::new())
-            .pipeline_context_with_placement(
-                PipelineGroupId::from("g"),
-                PipelineId::from("p"),
-                4,
-                1,
-                0,
-                0,
-                2,
-            );
-
-        let attrs = ctx.pipeline_attribute_set();
-
-        assert_eq!(attrs.engine_attrs.core_id, 4);
-        assert_eq!(attrs.engine_attrs.numa_node_id, 2);
     }
 
     /// Scenario: a pipeline context with a listener plan is converted to a node context.

@@ -34,7 +34,7 @@ use tokio::sync::watch;
 
 use crate::common::background_refresh::{
     AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
-    BackgroundProviderRefreshPolicy, register_auth_extension_metrics,
+    BackgroundProviderRefreshPolicy,
 };
 
 use self::auth::FlatFileUserPassAuth;
@@ -73,18 +73,13 @@ fn validate_config(config: &serde_json::Value) -> Result<(), ConfigError> {
 
 /// Builds an `FlatFileUserPassAuthExtension` bundle.
 fn create(
-    ext_ctx: &ExtensionContext,
+    _ext_ctx: &ExtensionContext,
     name: otel_arrow_dfe_config::ExtensionId,
     ext_config: Arc<ExtensionUserConfig>,
     extension_config: &ExtensionConfig,
 ) -> Result<ExtensionBundle, ConfigError> {
     // Validate config now so a bad config fails fast at wiring time.
     let config = parse_config(&ext_config.config)?;
-
-    // Register a dedicated owning handle + metric set for this extension instance.
-    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
-    let metrics = register_auth_extension_metrics(&telemetry, FLAT_FILE_USER_PASS_AUTH_URN);
-    let tracker = BackgroundProviderMetricsTracker::new(metrics);
 
     // Empty token cache; the background refresh loop publishes the first token.
     let (tx, _rx) = watch::channel(None);
@@ -104,14 +99,15 @@ fn create(
         FlatFileUserPassAuth::new(config),
         refresh_policy,
         tx,
-        tracker,
+        BackgroundProviderMetricsTracker::unregistered(),
     );
+    let register_metrics = extension.auth_metrics_registration(FLAT_FILE_USER_PASS_AUTH_URN);
 
     ExtensionWrapper::builder(name, ext_config, extension_config)
         .active()
         .with_readiness_probe()
         .shared::<FlatFileUserPassAuthExtension>(extension)
-        .with_telemetry(telemetry)
+        .with_telemetry(ExtensionVariant::Shared, register_metrics)
         .build()
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),

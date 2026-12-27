@@ -34,7 +34,7 @@ use tokio::sync::watch;
 
 use crate::common::background_refresh::{
     AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
-    BackgroundProviderRefreshPolicy, register_auth_extension_metrics,
+    BackgroundProviderRefreshPolicy,
 };
 
 use self::auth::FlatFileSaslAuth;
@@ -70,7 +70,7 @@ fn validate_config(config: &serde_json::Value) -> Result<(), ConfigError> {
 }
 
 fn create(
-    ext_ctx: &ExtensionContext,
+    _ext_ctx: &ExtensionContext,
     name: otel_arrow_dfe_config::ExtensionId,
     ext_config: Arc<ExtensionUserConfig>,
     extension_config: &ExtensionConfig,
@@ -78,9 +78,6 @@ fn create(
     let config = parse_config(&ext_config.config)?;
     let startup_timeout = config.startup_timeout;
 
-    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
-    let metrics = register_auth_extension_metrics(&telemetry, FLAT_FILE_SASL_AUTH_URN);
-    let tracker = BackgroundProviderMetricsTracker::new(metrics);
     let refresh_policy = BackgroundProviderRefreshPolicy::periodic(
         config.password_secret_file_refresh,
     )
@@ -93,14 +90,15 @@ fn create(
         FlatFileSaslAuth::new(config),
         refresh_policy,
         tx,
-        tracker,
+        BackgroundProviderMetricsTracker::unregistered(),
     );
+    let register_metrics = extension.auth_metrics_registration(FLAT_FILE_SASL_AUTH_URN);
 
     ExtensionWrapper::builder(name, ext_config, extension_config)
         .active()
         .with_readiness_probe_timeout_override(startup_timeout)
         .shared::<FlatFileSaslAuthExtension>(extension)
-        .with_telemetry(telemetry)
+        .with_telemetry(ExtensionVariant::Shared, register_metrics)
         .build()
         .map_err(|error| ConfigError::InvalidUserConfig {
             error: error.to_string(),

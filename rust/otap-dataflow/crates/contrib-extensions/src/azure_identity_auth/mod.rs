@@ -41,7 +41,6 @@ use self::auth::Auth;
 use self::config::Config;
 use crate::common::background_refresh::{
     AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
-    register_auth_extension_metrics,
 };
 use crate::common::token_refresh::{NON_EXPIRING_TOKEN_REFRESH_INTERVAL, TokenProviderExtension};
 
@@ -75,7 +74,7 @@ fn validate_config(config: &serde_json::Value) -> Result<(), ConfigError> {
 
 /// Builds an `AzureIdentityAuthExtension` bundle.
 fn create(
-    ext_ctx: &ExtensionContext,
+    _ext_ctx: &ExtensionContext,
     name: otel_arrow_dfe_config::ExtensionId,
     ext_config: Arc<ExtensionUserConfig>,
     extension_config: &ExtensionConfig,
@@ -86,11 +85,6 @@ fn create(
     let auth = Auth::new(&config).map_err(|e| ConfigError::InvalidUserConfig {
         error: format!("failed to initialize Azure credential: {e}"),
     })?;
-
-    // Register a dedicated owning handle + metric set for this extension instance.
-    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
-    let metrics = register_auth_extension_metrics(&telemetry, AZURE_IDENTITY_AUTH_URN);
-    let tracker = BackgroundProviderMetricsTracker::new(metrics);
 
     // Empty token cache; the background refresh loop publishes the first token.
     let (tx, _rx) = watch::channel(None);
@@ -105,14 +99,15 @@ fn create(
         )
         .expect("const configuration is valid"),
         tx,
-        tracker,
+        BackgroundProviderMetricsTracker::unregistered(),
     );
+    let register_metrics = extension.auth_metrics_registration(AZURE_IDENTITY_AUTH_URN);
 
     ExtensionWrapper::builder(name, ext_config, extension_config)
         .active()
         .with_readiness_probe_timeout_override(config.startup_timeout)
         .shared::<AzureIdentityAuthExtension>(extension)
-        .with_telemetry(telemetry)
+        .with_telemetry(ExtensionVariant::Shared, register_metrics)
         .build()
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),

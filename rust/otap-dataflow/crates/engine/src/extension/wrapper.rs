@@ -18,7 +18,9 @@ use crate::channel_mode::{LocalMode, SharedMode, wrap_extension_control_channel_
 use crate::config::ExtensionConfig;
 use crate::context::ExtensionContext;
 use crate::control::{ExtensionControlMsg, ShutdownPayload};
-use crate::entity_context::{EntityTelemetryGuard, EntityTelemetryHandle};
+use crate::entity_context::{
+    EntityTelemetryGuard, EntityTelemetryHandle, RegisterExtensionMetrics,
+};
 use crate::error::Error;
 use crate::local::extension as local_ext;
 use crate::local::message::LocalReceiver;
@@ -30,6 +32,7 @@ use otel_arrow_dfe_channel::error::RecvError;
 use otel_arrow_dfe_config::ExtensionId;
 use otel_arrow_dfe_config::extension::ExtensionUserConfig;
 use otel_arrow_dfe_telemetry::otel_debug;
+use otel_arrow_dfe_telemetry::registry::EntityKey;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry_macros::AttributeEnum;
 use std::future::Future;
@@ -194,7 +197,7 @@ pub enum ExtensionVariant {
 }
 
 impl ExtensionVariant {
-    /// Attribute string used in telemetry (`extension.variant`).
+    /// Attribute string used in telemetry (`pipeline_extension.variant`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -260,6 +263,8 @@ pub enum ExtensionWrapper {
         runtime_config: ExtensionConfig,
         /// Telemetry guard for this extension entity, set during wiring.
         telemetry: Option<EntityTelemetryGuard>,
+        /// Registers the extension's own metric sets, run during wiring.
+        register_metrics: Option<RegisterExtensionMetrics>,
         /// The lifecycle state (active with channels, or passive).
         lifecycle: ExtensionLifecycle<
             std::rc::Rc<dyn local_ext::Extension>,
@@ -281,6 +286,8 @@ pub enum ExtensionWrapper {
         runtime_config: ExtensionConfig,
         /// Telemetry guard for this extension entity, set during wiring.
         telemetry: Option<EntityTelemetryGuard>,
+        /// Registers the extension's own metric sets, run during wiring.
+        register_metrics: Option<RegisterExtensionMetrics>,
         /// The lifecycle state (active with channels, or passive).
         lifecycle:
             ExtensionLifecycle<Box<dyn shared_ext::Extension>, SharedReceiver<ExtensionControlMsg>>,
@@ -374,22 +381,47 @@ impl ExtensionWrapper {
         self
     }
 
+    fn take_register_metrics(&mut self) -> Option<RegisterExtensionMetrics> {
+        match self {
+            ExtensionWrapper::Local {
+                register_metrics, ..
+            }
+            | ExtensionWrapper::Shared {
+                register_metrics, ..
+            } => register_metrics.take(),
+        }
+    }
+
+    /// Registers the `pipeline_extension` entity of this variant, the metric sets of the
+    /// extension and its control channel. The wrapper owns them from then on.
+    ///
+    /// Call this only for variants that are kept after the unused ones are pruned.
+    pub(crate) fn wire_telemetry(
+        mut self,
+        ext_ctx: &ExtensionContext,
+        channel_metrics: &mut ChannelMetricsRegistry,
+        channel_metrics_enabled: bool,
+    ) -> (Self, EntityKey) {
+        let telemetry = ext_ctx.extension_telemetry_handle(self.name(), self.variant());
+        if let Some(register_metrics) = self.take_register_metrics() {
+            register_metrics(&telemetry);
+        }
+        let guard = telemetry.into_guard();
+        let entity_key = guard.handle().entity_key();
+        let wrapper = self.with_control_channel_metrics(
+            guard.handle(),
+            ext_ctx,
+            channel_metrics,
+            channel_metrics_enabled,
+        );
+        (wrapper.with_entity_telemetry_guard(guard), entity_key)
+    }
+
     /// Extracts the wrapper's `EntityTelemetryGuard`, if one was wired.
     pub(crate) fn take_telemetry_guard(&mut self) -> Option<EntityTelemetryGuard> {
         match self {
             ExtensionWrapper::Local { telemetry, .. }
             | ExtensionWrapper::Shared { telemetry, .. } => telemetry.take(),
-        }
-    }
-
-    /// Returns the entity key if telemetry was already attached to this wrapper.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn entity_key(&self) -> Option<otel_arrow_dfe_telemetry::registry::EntityKey> {
-        match self {
-            ExtensionWrapper::Local { telemetry, .. }
-            | ExtensionWrapper::Shared { telemetry, .. } => {
-                telemetry.as_ref().map(|g| g.handle().entity_key())
-            }
         }
     }
 
@@ -406,6 +438,7 @@ impl ExtensionWrapper {
                 user_config,
                 runtime_config,
                 telemetry,
+                register_metrics,
                 lifecycle,
                 instance_factory,
             } => {
@@ -455,6 +488,7 @@ impl ExtensionWrapper {
                     user_config,
                     runtime_config,
                     telemetry,
+                    register_metrics,
                     lifecycle,
                     instance_factory,
                 }
@@ -464,6 +498,7 @@ impl ExtensionWrapper {
                 user_config,
                 runtime_config,
                 telemetry,
+                register_metrics,
                 lifecycle,
                 instance_factory,
             } => {
@@ -513,6 +548,7 @@ impl ExtensionWrapper {
                     user_config,
                     runtime_config,
                     telemetry,
+                    register_metrics,
                     lifecycle,
                     instance_factory,
                 }
@@ -795,77 +831,4 @@ impl ExtensionBundle {
         }
         Ok(())
     }
-
-    /// Wire entity telemetry and control-channel metrics onto each variant
-    /// present in this bundle. Local and Shared variants of the same
-    /// `ExtensionId` get **distinct** entity registrations so their
-    /// telemetry stays separable downstream.
-    pub(crate) fn wire_telemetry(
-        &mut self,
-        extension_id: ExtensionId,
-        ext_ctx: &ExtensionContext,
-        channel_metrics: &mut ChannelMetricsRegistry,
-        channel_metrics_enabled: bool,
-    ) -> ExtensionEntityKeys {
-        let mut keys = ExtensionEntityKeys::default();
-        if let Some(w) = self.local.take() {
-            let (wired, key) = wire_variant_telemetry(
-                w,
-                extension_id.clone(),
-                ExtensionVariant::Local,
-                ext_ctx,
-                channel_metrics,
-                channel_metrics_enabled,
-            );
-            keys.local = Some(key);
-            self.local = Some(wired);
-        }
-        if let Some(w) = self.shared.take() {
-            let (wired, key) = wire_variant_telemetry(
-                w,
-                extension_id,
-                ExtensionVariant::Shared,
-                ext_ctx,
-                channel_metrics,
-                channel_metrics_enabled,
-            );
-            keys.shared = Some(key);
-            self.shared = Some(wired);
-        }
-        keys
-    }
-}
-
-fn wire_variant_telemetry(
-    mut w: ExtensionWrapper,
-    extension_id: ExtensionId,
-    variant: ExtensionVariant,
-    ext_ctx: &ExtensionContext,
-    channel_metrics: &mut ChannelMetricsRegistry,
-    channel_metrics_enabled: bool,
-) -> (
-    ExtensionWrapper,
-    otel_arrow_dfe_telemetry::registry::EntityKey,
-) {
-    let guard = w.take_telemetry_guard().unwrap_or_else(|| {
-        ext_ctx
-            .extension_telemetry_handle(extension_id, variant)
-            .into_guard()
-            .1
-    });
-    let entity_key = guard.handle().entity_key();
-    let w = w.with_control_channel_metrics(
-        guard.handle(),
-        ext_ctx,
-        channel_metrics,
-        channel_metrics_enabled,
-    );
-    (w.with_entity_telemetry_guard(guard), entity_key)
-}
-
-/// Entity keys assigned to each variant in a wired [`ExtensionBundle`].
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ExtensionEntityKeys {
-    pub local: Option<otel_arrow_dfe_telemetry::registry::EntityKey>,
-    pub shared: Option<otel_arrow_dfe_telemetry::registry::EntityKey>,
 }

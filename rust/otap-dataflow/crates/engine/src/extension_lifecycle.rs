@@ -1498,16 +1498,11 @@ mod tests {
                 .unwrap();
 
             let mut channel_metrics = ChannelMetricsRegistry::default();
-            let keys = bundle.wire_telemetry(
-                "guarded".into(),
+            let (wrapper, entity_key) = bundle.take_local().unwrap().wire_telemetry(
                 &ext_ctx,
                 &mut channel_metrics,
                 false,
             );
-            let entity_key = keys
-                .local
-                .expect("wire_telemetry must register the local variant's entity");
-            let wrapper = bundle.take_local().unwrap();
 
             assert!(
                 registry.visit_entity(entity_key, |_| ()).is_some(),
