@@ -122,7 +122,7 @@ fn log_matches(entry: &telemetry::LogEntry, filters: &LogFilters) -> bool {
     if !context_attr_matches(
         &entry.contexts,
         &filters.pipeline_group_id,
-        &["pipeline.group.id", "pipeline_group_id"],
+        &["pipeline_group.id", "pipeline_group_id"],
     ) {
         return false;
     }
@@ -163,7 +163,13 @@ fn filter_compact_metric_set(
     metric_set: &telemetry::MetricSet,
     filters: &MetricsFilters,
 ) -> Option<telemetry::MetricSet> {
-    if !metric_set_matches(&metric_set.name, &metric_set.attributes, filters) {
+    if !metric_set_matches(&metric_set.name, &metric_set.attributes, filters)
+        || !node_matches(
+            &metric_set.attributes,
+            &metric_set.data_point_attributes,
+            filters,
+        )
+    {
         return None;
     }
     let metrics = metric_set
@@ -194,9 +200,10 @@ fn filter_full_metric_set(
         .metrics
         .iter()
         .filter(|point| metric_name_matches(&point.metadata.name, &filters.metric_names))
+        .filter(|point| node_matches(&metric_set.attributes, &point.attributes, filters))
         .cloned()
         .collect::<Vec<_>>();
-    if !filters.metric_names.is_empty() && metrics.is_empty() {
+    if (!filters.metric_names.is_empty() || filters.node_id.is_some()) && metrics.is_empty() {
         return None;
     }
     Some(telemetry::MetricSetWithMetadata {
@@ -223,7 +230,7 @@ fn metric_set_matches(
     if !attribute_matches(
         attributes,
         &filters.pipeline_group_id,
-        &["pipeline.group.id", "pipeline_group_id"],
+        &["pipeline_group.id", "pipeline_group_id"],
     ) {
         return false;
     }
@@ -241,10 +248,24 @@ fn metric_set_matches(
     ) {
         return false;
     }
-    if !attribute_matches(attributes, &filters.node_id, &["node.id", "node_id"]) {
-        return false;
-    }
     true
+}
+
+/// Channel and flow metrics name the node on the data point, not on the metric set. A
+/// control channel names its node only in its id, `node:<node>:control`.
+fn node_matches(
+    set_attributes: &BTreeMap<String, telemetry::AttributeValue>,
+    data_point_attributes: &BTreeMap<String, telemetry::AttributeValue>,
+    filters: &MetricsFilters,
+) -> bool {
+    let is_node = [set_attributes, data_point_attributes]
+        .iter()
+        .any(|attributes| attribute_matches(attributes, &filters.node_id, &["node.id", "node_id"]));
+    let control_channel = filters
+        .node_id
+        .as_ref()
+        .map(|id| format!("node:{id}:control"));
+    is_node || attribute_matches(set_attributes, &control_channel, &["channel.id"])
 }
 
 fn metric_name_matches(metric_name: &str, filters: &[String]) -> bool {

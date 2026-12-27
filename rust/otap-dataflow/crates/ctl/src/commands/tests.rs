@@ -1013,7 +1013,7 @@ async fn logs_get_filters_by_pipeline_scope_client_side() {
                             "entity_key": "EntityKey(1)",
                             "schema_name": "node.attrs",
                             "attributes": {
-                                "pipeline.group.id": { "String": "tenant-a" },
+                                "pipeline_group.id": { "String": "tenant-a" },
                                 "pipeline.id": { "String": "ingest" },
                                 "node.id": { "String": "receiver" }
                             }
@@ -1034,7 +1034,7 @@ async fn logs_get_filters_by_pipeline_scope_client_side() {
                             "entity_key": "EntityKey(2)",
                             "schema_name": "node.attrs",
                             "attributes": {
-                                "pipeline.group.id": { "String": "tenant-b" },
+                                "pipeline_group.id": { "String": "tenant-b" },
                                 "pipeline.id": { "String": "egress" },
                                 "node.id": { "String": "receiver" }
                             }

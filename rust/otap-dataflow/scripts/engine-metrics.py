@@ -174,16 +174,37 @@ def fetch(url):
 # --- parse & group --------------------------------------------------
 
 
-def _gkey(ms):
-    """Group key = (metric_set name, non-core-id attributes as tuple).
+# Attributes that differ between the cores of one pipeline instance.
+_CORE_ATTRS = ("core.id", "numa_node.id")
 
-    Metric-set instances that differ only in ``core.id`` are collapsed
+# Attributes that name the entity of a metric set in its section header.
+_ID_ATTRS = (
+    "node.id",
+    "channel.id",
+    "flow.id",
+    "pipeline_extension.id",
+    "controller_extension.id",
+)
+
+
+def _metric_key(name, attrs):
+    """Metric name plus data point attributes, e.g. ``messages{port.id=default}``."""
+    if not attrs:
+        return name
+    labels = ",".join(f"{k}={attr_val(attrs, k)}" for k in sorted(attrs))
+    return f"{name}{{{labels}}}"
+
+
+def _gkey(ms):
+    """Group key = (metric_set name, attributes other than the core's as tuple).
+
+    Metric-set instances that differ only in their core are collapsed
     into the same group so we can show per-core breakdown.
     """
     name = ms.get("name", "")
     attrs = ms.get("attributes", {})
     extras = tuple(
-        sorted((k, str(attr_val(attrs, k))) for k in attrs if k != "core.id")
+        sorted((k, str(attr_val(attrs, k))) for k in attrs if k not in _CORE_ATTRS)
     )
     return (name, extras)
 
@@ -192,8 +213,8 @@ def parse(data):
     """Parse the JSON response into groups keyed by :func:`_gkey`.
 
     Returns ``OrderedDict[key] -> {name, attrs, cores, meta}`` where
-    *cores* maps ``core_id -> {metric_name: value}`` and *meta* maps
-    ``metric_name -> {instrument, unit}``.
+    *cores* maps ``core_id -> {metric_key: value}`` and *meta* maps
+    ``metric_key -> {instrument, unit}``, see :func:`_metric_key`.
     """
     groups = OrderedDict()
     for ms in data.get("metric_sets", []):
@@ -205,7 +226,7 @@ def parse(data):
         if key not in groups:
             groups[key] = dict(
                 name=ms.get("name", ""),
-                attrs={k: attr_val(attrs, k) for k in attrs if k != "core.id"},
+                attrs={k: attr_val(attrs, k) for k in attrs if k not in _CORE_ATTRS},
                 cores={},
                 meta={},
             )
@@ -214,20 +235,22 @@ def parse(data):
         vals = {}
         if isinstance(raw, list):  # format=json (with metadata)
             for m in raw:
-                mn = m.get("name", "")
+                mn = _metric_key(m.get("name", ""), m.get("attributes"))
                 vals[mn] = m.get("value", 0)
                 g["meta"][mn] = dict(
                     instrument=m.get("instrument", ""),
                     unit=m.get("unit", ""),
                 )
         elif isinstance(raw, dict):  # format=json_compact
-            for mn, v in raw.items():
+            for name, v in raw.items():
+                mn = _metric_key(name, ms.get("data_point_attributes"))
                 vals[mn] = (
                     v.get("value", v) if isinstance(v, dict) and "value" in v else v
                 )
 
         ck = int(core) if core is not None else None
-        g["cores"][ck] = vals
+        # A set is reported once per combination of data point attributes.
+        g["cores"].setdefault(ck, {}).update(vals)
     return groups
 
 
@@ -341,9 +364,12 @@ def _print_section(grp, prev, key, show_pc):
     real_cores = sorted(c for c in cores if c is not None)
     nc = len(real_cores)
 
-    # -- header -- show node.id (or metric-set name) plus core count
-    node_id = attrs.get("node.id", "")
-    hdr = f"{name}  [{node_id}]" if node_id else name
+    # -- header -- show the entity's id (or metric-set name) plus core count
+    entity_id = next((attrs[k] for k in _ID_ATTRS if attrs.get(k)), "")
+    hdr = f"{name}  [{entity_id}]" if entity_id else name
+    generation = attrs.get("pipeline_instance.deployment_generation")
+    if generation:
+        hdr += f"  (generation {generation})"
     if nc > 1:
         hdr += f"  ({nc} cores)"
     print(f"  {hdr}")
@@ -375,7 +401,7 @@ def _print_section(grp, prev, key, show_pc):
         col = f"    {n1}: {v1}"
         if i + 1 < len(entries):
             n2, v2 = entries[i + 1]
-            print(f"{col:<48}{n2}: {v2}")
+            print(f"{col:<47} {n2}: {v2}")
             i += 2
         else:
             print(col)
@@ -421,7 +447,7 @@ def main():
     ap.add_argument(
         "-u",
         "--url",
-        default="http://127.0.0.1:8080/metrics?reset=false&format=json",
+        default="http://127.0.0.1:8080/api/v1/telemetry/metrics?reset=false&format=json",
         help="metrics endpoint URL",
     )
     ap.add_argument(
@@ -441,7 +467,7 @@ def main():
         default="",
         help=(
             "comma-separated substrings; only metric sets whose name "
-            "or attributes match are shown (applied after --kind)"
+            "or attributes (including those of data points) match are shown (applied after --kind)"
         ),
     )
     ap.add_argument(
@@ -515,6 +541,7 @@ def main():
                     if any(
                         f in g["name"].lower()
                         or any(f in str(av).lower() for av in g["attrs"].values())
+                        or any(f in mn.lower() for c in g["cores"].values() for mn in c)
                         for f in filters
                     )
                 )

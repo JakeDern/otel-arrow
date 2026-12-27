@@ -113,7 +113,8 @@ Filter changes reset dependent visualization state through
 
 ### Derived and chart state
 
-- previous counters for rate derivation: `pipelinePrev`, `tokioPrev`
+- previous counter value per series for delta derivation:
+  `clientDeltaPrevBySeries`
 - hold-last engine values: `lastEngineCpuUtilPercent`,
   `lastEngineMemoryRssMiB`, `lastEngineUptimeSeconds`
 - bounded in-memory series: `pipelineSeries`, `channelSeries`, `nodeSeries`
@@ -131,7 +132,7 @@ Series are trimmed to `MAX_WINDOW_MS`.
 - core selector fallback (`resolveSelectedCoreId`, default `__all__`)
 
 Pipeline selector UI keeps hierarchy readability using optgroups by
-`pipeline.group.id`.
+`pipeline_group.id`.
 
 ## Metric derivation and card updates
 
@@ -154,11 +155,26 @@ Rules:
 `main.js` derives:
 
 - direct averages/sums for gauge-like fields
-- rates from delta counters using current sample interval
-- rates from cumulative counters using previous snapshot state
+- rates from the per-poll deltas of `deriveClientDeltas()`, using the current
+  sample interval
+
+Deltas are taken per series before metric sets are added up. A pipeline instance
+with its own generation or core has its own series, so its start or stop does not
+change the rates of the others.
+
+After a rollback or a quick resize down and up, two instances can report the same
+series for a short time. Their values are added up before the delta is taken. When
+one of them ends, the sum drops. This counts as a reset: the series shows no
+traffic for that poll and continues from the new value.
 
 Derived values are also recorded into `pipelineSeries` for chart rendering and
 freeze/scrub playback.
+
+### Aggregation
+
+`aggregateMetricSets()` merges the sets of one entity across cores and across the
+pipeline instances that overlap during a rollout. Data points with different
+attributes stay separate.
 
 ## Graph construction and topology rules
 
@@ -168,8 +184,13 @@ Input: filtered metric sets + allowed channel kinds (`pdata` or `control`).
 
 Process:
 
-- collect sender/receiver endpoint records by `channel.id`
-- merge node attributes from node and endpoint metric sets
+- collect `channel`, `channel.sender` and `channel.receiver` sets by `channel.id`
+- read the sending and receiving nodes and ports from the `node.id` and `port.id`
+  data point attributes
+- read the node of a node control channel from its id,
+  `node:<node>:control`; the control channel of an extension belongs to no node
+- take node attributes from node metric sets, and derive `node.kind` from the
+  channels for a node that reports no metrics of its own
 - materialize edges as sender x receiver pairs
 - assign stable edge ids: `<channelId>::<source>::<target>::<port>`
 - keep node port lists for rendering
@@ -180,12 +201,12 @@ Process:
 - ignore channels with missing sender or receiver
 - filter channels by kind when requested
 - remove nodes not participating in any channel
-- fallback missing `node.port` to `default`
+- fallback missing `port.id` to `default`
 - sort node and port lists for deterministic behavior
 
 ### Layout and readability rules (`layoutGraph`)
 
-- classify nodes into receiver/processor/exporter lanes using `node.type`
+- classify nodes into receiver/processor/exporter lanes using `node.kind`
 - compute processor columns from processor->processor topological levels
 - rank nodes by traffic for ordering
 - size nodes from port count and label width

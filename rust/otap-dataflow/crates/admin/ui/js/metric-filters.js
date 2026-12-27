@@ -1,9 +1,13 @@
 // Metric-set filtering and aggregation for selector-scoped views.
 // Handles per-core collapse and metric aggregation semantics.
 import {
+  dataPointKey,
   getPipelineSelectionKeyFromAttrs,
   normalizeAttributes,
 } from "./pipeline-utils.js";
+
+const GENERATION_ATTR = "pipeline_instance.deployment_generation";
+const CORE_ATTRS = ["core.id", "numa_node.id", "thread.id"];
 
 // Filter and aggregate metric sets for selector-scoped views.
 // When "all cores" is selected, aggregation removes per-core/thread dimensions
@@ -31,14 +35,31 @@ function getAggregationMode(metric) {
   return "avg";
 }
 
-export function aggregateMetricSets(metricSets) {
+// Percentiles in `details` cannot be merged and are left out.
+function mergeDistributions(a, b) {
+  if (!b?.count) return a;
+  if (!a?.count) return b;
+  return {
+    min: Math.min(a.min, b.min),
+    max: Math.max(a.max, b.max),
+    sum: a.sum + b.sum,
+    count: a.count + b.count,
+  };
+}
+
+// Merge sets of the same entity across cores and across pipeline instances, which
+// overlap during a rollout. Data points stay separate, because one set name can
+// report several channel endpoints, topics or signals.
+export function aggregateMetricSets(metricSets, { keepCore = false } = {}) {
   const groups = new Map();
   metricSets.forEach((set) => {
     const attrs = normalizeAttributes(set.attributes || {});
     const mergedAttrs = { ...attrs };
-    delete mergedAttrs["core.id"];
-    delete mergedAttrs["numa.node.id"];
-    delete mergedAttrs["thread.id"];
+    if (!keepCore) {
+      CORE_ATTRS.forEach((name) => delete mergedAttrs[name]);
+    }
+    const generation = mergedAttrs[GENERATION_ATTR];
+    delete mergedAttrs[GENERATION_ATTR];
     const attrEntries = Object.entries(mergedAttrs).sort(([a], [b]) =>
       a.localeCompare(b)
     );
@@ -48,23 +69,30 @@ export function aggregateMetricSets(metricSets) {
       group = {
         name: set.name,
         attributes: mergedAttrs,
+        generations: new Set(),
         metrics: new Map(),
       };
       groups.set(key, group);
     }
+    if (generation != null) group.generations.add(generation);
     (set.metrics || []).forEach((metric) => {
       const metricName = metric.name;
       if (!metricName) return;
-      const existing = group.metrics.get(metricName);
+      // The channel of a starting instance shows zero capacity until its first report.
+      if (set.name === "channel" && metricName === "capacity" && metric.value === 0) return;
+      const metricKey = `${metricName}::${dataPointKey(metric.attributes)}`;
+      const existing = group.metrics.get(metricKey);
       if (typeof metric.value !== "number" || !Number.isFinite(metric.value)) {
         if (!existing) {
-          group.metrics.set(metricName, {
+          group.metrics.set(metricKey, {
             metric: { ...metric },
             sum: 0,
             count: 0,
             mode: getAggregationMode(metric),
             hasNumeric: false,
           });
+        } else {
+          existing.metric.value = mergeDistributions(existing.metric.value, metric.value);
         }
         return;
       }
@@ -82,7 +110,7 @@ export function aggregateMetricSets(metricSets) {
       entry.count += 1;
       entry.mode = mode;
       entry.hasNumeric = true;
-      group.metrics.set(metricName, entry);
+      group.metrics.set(metricKey, entry);
     });
   });
 
@@ -97,9 +125,15 @@ export function aggregateMetricSets(metricSets) {
       const value = entry.mode === "avg" ? entry.sum / (entry.count || 1) : entry.sum;
       metrics.push({ ...entry.metric, value });
     });
+    const attributes = { ...group.attributes };
+    if (group.generations.size) {
+      attributes[GENERATION_ATTR] = Array.from(group.generations)
+        .sort((a, b) => Number(a) - Number(b))
+        .join(", ");
+    }
     aggregated.push({
       name: group.name,
-      attributes: group.attributes,
+      attributes,
       metrics,
     });
   });
@@ -134,11 +168,14 @@ export function getDagMetricSets(
   { selectedPipelineKey = null, selectedCoreId = null, coreAllId = "__all__" } = {}
 ) {
   if (dagScope.mode !== "connected" || !(dagScope.pipelineKeys instanceof Set)) {
-    return filterMetricSets(metricSets, {
+    const filtered = filterMetricSets(metricSets, {
       selectedPipelineKey,
       selectedCoreId,
       coreAllId,
     });
+    return selectedCoreId === coreAllId
+      ? filtered
+      : aggregateMetricSets(filtered, { keepCore: true });
   }
 
   const scoped = metricSets.filter((set) => {

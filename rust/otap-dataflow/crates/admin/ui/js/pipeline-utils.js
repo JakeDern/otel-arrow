@@ -20,10 +20,17 @@ export function normalizeAttributes(attrs) {
   return out;
 }
 
+// Stable text form of a data point's attributes, for use in map keys.
+export function dataPointKey(attrs) {
+  return JSON.stringify(
+    Object.entries(normalizeAttributes(attrs)).sort(([a], [b]) => a.localeCompare(b))
+  );
+}
+
 // Accept known attribute aliases to handle backend naming variations.
 export function getPipelineGroupId(attrs) {
   return (
-    attrs["pipeline.group.id"] ||
+    attrs["pipeline_group.id"] ||
     attrs["pipeline_group_id"] ||
     attrs["otelcol.pipeline_group.id"] ||
     ""
