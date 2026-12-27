@@ -911,7 +911,7 @@ struct TopicAttributes {
 
 let registrar = pipeline_ctx
     .metric_set_registrar()
-    .with_attributes(&TopicAttributes { topic });
+    .with_registration_attributes(&TopicAttributes { topic });
 let metrics = ReceiverMetrics::register(&registrar);
 ```
 
@@ -998,6 +998,10 @@ and exporters, those of node control channels, and the channel queue gauges.
 
 `pipeline.uid` is new each time the engine starts, so every series that carries
 it restarts with the engine.
+
+`engine.uid` always holds the generated value. A value that is configured for the
+resource or found by a resource detector is ignored, and a warning is logged at
+startup.
 
 #### Views
 
@@ -1114,6 +1118,17 @@ today.
 Channel metrics also lose the labels of all other node attributes, such as
 `otel_scope_node_urn`, and `node_input_*`, `node_output_*`, and
 `node_completion_*` lose all `otel_scope_channel_*` labels.
+
+#### Admin JSON and line protocol
+
+The JSON, compact JSON, and line protocol formats of the admin endpoints keep
+their structure: one entry per metric set, with the name of the metric set and
+short metric names. Only the attributes, the renamed and new metric sets, and the
+attributes that move to data points change.
+
+The `attrs` parameter of `/api/v1/telemetry/metrics/aggregate` keeps matching
+scope attributes only. Keys that move to data points, such as `topic`, no longer
+split its results.
 
 ## Drawbacks
 
