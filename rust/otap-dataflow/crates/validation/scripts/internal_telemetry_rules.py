@@ -12,7 +12,8 @@ entry with its reason here. Nothing is allowed implicitly.
   rejects the old form.
 - OWNERS and SCOPE_ATTRIBUTES describe the scopes of the RFC, for `--final`.
 - ALLOWED lists the differences that may remain after the translation.
-- SPLIT_SCOPES lists the metric sets that are exported in several equal scopes.
+- SPLIT_SCOPES lists the metric sets that captures from before RFC 0012 export in
+  several equal scopes.
 """
 
 import re
@@ -283,9 +284,10 @@ ALLOWED = [
     ),
 ]
 
-# Metric set name -> why it is exported in several equal scopes. Those scopes
-# still may not have a metric in common. Entity types do not appear here, so
-# every equal scope is an error once scopes are named after entity types.
+# Metric set name -> why a capture from before RFC 0012 has it in several equal
+# scopes. Those scopes still may not have a metric in common. Scopes are now named
+# after entity types, which do not appear here, so there an equal scope is always
+# an error unless the run has an overlap of two pipeline instances.
 SPLIT_SCOPES = {
     name: "implemented by several Rust types with the same metric set name"
     for name in (
