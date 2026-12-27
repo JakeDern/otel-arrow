@@ -137,28 +137,29 @@ Channels connect nodes within a pipeline. There are two types of channels:
 - PData Channel: Used for ingesting batches of telemetry signals (metrics, logs,
   events, spans)
 
-Channels are observed via two endpoint perspectives: sender and receiver.
+Every queue is one `channel` entity, however many nodes send to it or receive
+from it. Its metrics are:
 
-- Sender-side signals attach the sender node identity plus `channel.*`
-  attributes.
-- Receiver-side signals attach the receiver node identity plus `channel.*`
-  attributes.
-- `channel.id` connects sender and receiver signals that belong to the same
-  channel.
+- `channel.sender` and `channel.receiver`: the messages that pass each end of the
+  channel. On PData channels, the `node.id` and `port.id` datapoint attributes
+  name the connected port.
+- `channel`: the depth and capacity of the queue, once per channel.
+
+The control channel of an extension has the `pipeline_extension.id` and
+`pipeline_extension.variant` datapoint attributes on all of these metrics.
 
 Attributes:
 
-- `channel.id`: Unique channel identifier (in scope of the pipeline).
+- `channel.id`: Channel identifier (in scope of the pipeline instance).
 - `channel.kind`: Channel payload kind ("control" or "pdata").
 - `channel.mode`: Concurrency mode of the channel ("local" or "shared").
 - `channel.type`: Channel type ("mpsc" or "mpmc").
 - `channel.impl`: Channel implementation ("tokio", "flume", "internal").
-- `node.port`: Port associated with this channel endpoint.
 
 The `channel.id` format depends on the channel kind:
 
-- Control Channel: `{owner}:control`, where the owner is the node or extension
-  that owns the channel.
+- Control Channel: `{node.id}:control` for a node, and
+  `extension:{extension.id}:control` for an extension.
 - PData Channel: `hyperedge:<hash>`, where the stable hash covers the complete
   source, destination, and dispatch-policy signature.
 
@@ -180,7 +181,7 @@ and may change on restart or reconfiguration.
   reloads; intended to remain consistent for the same logical pipeline graph.
 - `channel.id`: Stable across configuration reloads while its owner or complete
   PData hyperedge signature remains unchanged.
-- `node.port`: Stable across configuration reloads for a given pipeline graph.
+- `port.id`: Stable across configuration reloads for a given pipeline graph.
 
 ## Entity relationships
 
@@ -194,7 +195,8 @@ Service -> Process -> Execution Engine -> Pipeline Group -> Pipeline -> Node
 Channels connect nodes:
 
 - `channel.id` identifies one control-channel owner or one complete PData
-  hyperedge; all endpoints of a PData hyperedge share the same `channel.id`.
-- Node identity is carried by the `node.*` attributes on each signal.
+  hyperedge; all ends of a PData hyperedge share the same `channel.id`.
+- The connected nodes are the `node.id` datapoint attributes of `channel.sender`
+  and `channel.receiver`.
 - Endpoint role is implied by the metric set (e.g. `channel.sender` vs
   `channel.receiver`), not by a channel attribute.
