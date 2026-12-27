@@ -47,16 +47,16 @@ between **types** of scope: it gives the enclosing scope context.
 
 The [entity-reporting RFC](https://github.com/open-telemetry/otel-arrow/pull/4798)
 proposes reporting logical entities and their running instances. Today's
-`otap.pipeline` is the scope that flow and extension signals extend. It
-describes a pipeline execution (including generation and core), not a logical
-pipeline across deployments. Signals of the execution itself belong to
-`otap.pipeline_instance` and `otap.runtime`. `otap.node` and `otap.channel` are
-part of the former. A channel is one queue: the ports at its ends are the
-`node.id` and `port.id` attributes of its sender and receiver metrics. A control
-channel has no ports. That of an extension names the extension with
-`pipeline_extension.id` and `pipeline_extension.variant`. These conventions
-describe emitted telemetry; they do not declare runtime UIDs, lifecycle events,
-or live topology edges.
+`otap.pipeline` is the scope that extension signals extend. It describes a
+pipeline execution (including generation and core), not a logical pipeline
+across deployments. Signals of the execution itself belong to
+`otap.pipeline_instance` and `otap.runtime`. `otap.node`, `otap.channel`, and
+`otap.flow` are part of the former. A channel is one queue: the ports at its
+ends are the `node.id` and `port.id` attributes of its sender and receiver
+metrics. A control channel has no ports. That of an extension names the
+extension with `pipeline_extension.id` and `pipeline_extension.variant`. These
+conventions describe emitted telemetry; they do not declare runtime UIDs,
+lifecycle events, or live topology edges.
 
 Metrics use `<metric_set>.<instrument_name>` as their canonical convention name.
 Each metric records only its numeric `code_generation.metric_value_type`, its
