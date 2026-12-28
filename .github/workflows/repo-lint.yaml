@@ -122,9 +122,6 @@ jobs:
     - name: run pipeline perf idle-state variance unit tests
       run: python3 tools/pipeline_perf_test/scripts/test_idle_state_variance.py
 
-    - name: run internal telemetry volume unit tests
-      run: python3 rust/otap-dataflow/crates/validation/scripts/test_internal_telemetry_volume.py
-
   renovate-config-validation:
     runs-on: ubuntu-latest
 

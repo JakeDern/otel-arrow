@@ -59,9 +59,7 @@ crypto-openssl = ["otel-arrow-dfe-admin-api/crypto-openssl", "otel-arrow-dfe-ota
 
 [dev-dependencies]
 otel-arrow-dfe-engine = { workspace = true, features = ["test-utils"] }
-# `gcp-auth` is only here because `flat-file-user-pass-auth` on its own builds
-# with an unused import warning.
-otel-arrow-dfe-contrib-extensions = { workspace = true, features = ["flat-file-api-key-auth", "flat-file-user-pass-auth", "gcp-auth"] }
+otel-arrow-dfe-contrib-extensions = { workspace = true, features = ["flat-file-api-key-auth"] }
 bytes = { workspace = true }
 otel-arrow-dfe-otap = { workspace = true, features = ["test-utils"] }
 otel-arrow-dfe-contrib-nodes = { workspace = true }

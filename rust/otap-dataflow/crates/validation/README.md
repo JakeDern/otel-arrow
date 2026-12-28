@@ -479,59 +479,6 @@ and `validation_types`)
 `control_streams` on the Capture to declare which generator(s) should
 provide reference signals.
 
-## Internal telemetry volume
-
-The ignored test `internal_telemetry_volume` runs an engine under a fixed
-workload and captures the metrics it reports about itself.
-`scripts/internal_telemetry_volume.py` measures the captures and checks that a
-change did not add, remove, or merge any series.
-
-| Workload      | Covers                                                                 |
-| ------------- | ---------------------------------------------------------------------- |
-| `topology`    | Fan-in, output ports, competing consumers, flows, batch, fanout        |
-| `topology_mc` | `topology` on two cores                                                |
-| `topic`       | Topic nodes with acks, rejections, lag, and backpressure               |
-| `lifecycle`   | Resize down and up, a replacement, and a rollout that rolls back       |
-| `extension`   | Local and shared variants, a node and an extension with the same name  |
-| `syslog`      | TCP and UDP receivers                                                  |
-
-Capture a workload from `rust/otap-dataflow`, with at least two free cores:
-
-```bash
-INTERNAL_TELEMETRY_VOLUME_OUT=/tmp/volume \
-INTERNAL_TELEMETRY_VOLUME_LABEL=main-1 \
-INTERNAL_TELEMETRY_VOLUME_WORKLOAD=topology \
-cargo test -p otel-arrow-dfe-validation --release \
-  --test internal_telemetry_volume -- --ignored
-```
-
-The capture is written to `/tmp/volume/main-1/topology`, which must not hold one
-yet. Then measure any number of captures, or compare two of the same workload:
-
-```bash
-cd crates/validation/scripts
-python3 internal_telemetry_volume.py measure /tmp/volume/main-*/*
-python3 internal_telemetry_volume.py check \
-  /tmp/volume/main-1/topology /tmp/volume/change-1/topology
-```
-
-- `measure` reports a snapshot with the last data point of every series in the
-  run. A single export only holds the metric sets that changed since the last
-  one, so its size depends on timing.
-- `check` exits with 1 if it finds a difference that
-  `scripts/internal_telemetry_rules.py` does not allow. Add renames and allowed
-  differences there, with a reason. It accepts old and new names in the second
-  capture. With `--final` it accepts only new ones, and every attribute has to
-  be on the scope or the data point as in RFC 0012.
-- For `lifecycle`, `check` also compares the series between the operations, so
-  that a series lost after one of them is a difference. `run.json` holds these
-  `phases`, and the `overlaps` in which an old and a new pipeline instance may
-  export equal scopes.
-- One export is enough for a series to count as present in a phase, so `check`
-  does not notice an instance that goes silent partway through one.
-- `check` does not compare metric values, descriptions, histogram bounds,
-  resource attributes, or the Prometheus text.
-
 ## Troubleshooting
 
 - **Missing wire**: Ensure generator and capture are connected properly to
