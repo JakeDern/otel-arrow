@@ -570,6 +570,18 @@ where
         0,
         "metric sets should be cleaned up"
     );
+    let mut remaining: Vec<_> = registry
+        .entities()
+        .iter()
+        .map(|entity| entity.entity_type())
+        .collect();
+    remaining.sort_unstable();
+    assert_eq!(
+        remaining,
+        ["core", "engine", "numa_node"],
+        "only the entities of the controller should remain"
+    );
+    drop(controller_ctx);
     assert_eq!(registry.entity_count(), 0, "entities should be cleaned up");
 
     // Drain the metrics receiver and aggregate all snapshots.
